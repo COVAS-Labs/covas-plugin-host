@@ -88,7 +88,10 @@ class PluginLoaderTests(unittest.TestCase):
         self.assertIsInstance(host.stt_model, STTModel)
         self.assertIsInstance(host.tts_model, TTSModel)
         self.assertIsInstance(host.embedding_model, EmbeddingModel)
-        self.assertEqual([model["id"] for model in host.model_list()], ["fake-stt", "fake-tts", "fake-embedding"])
+        self.assertEqual(
+            [model["id"] for model in host.model_list()],
+            ["fake-plugin/fake-stt", "fake-plugin/fake-tts", "fake-plugin/fake-embedding"],
+        )
         self.assertEqual(
             {kind: pool.size for kind, pool in host.model_pools.items() if pool is not None},
             {"stt": 2, "tts": 3, "embedding": 1},

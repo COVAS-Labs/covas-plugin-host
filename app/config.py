@@ -10,6 +10,9 @@ from typing import Any
 DEFAULT_SETTINGS: dict[str, Any] = {
     "plugins_dir": "/app/plugins",
     "max_concurrent_requests": None,
+    "defaults": {},
+    "plugins": {},
+    "blocked_voice_settings": [],
     "stt": {},
     "tts": {},
     "embedding": {},

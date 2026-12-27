@@ -7,11 +7,12 @@ from typing import Any, Callable, Literal
 
 import contextlib
 import inspect
+import json
 import math
 import threading
 import time
 from uuid import uuid4
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 
 import anyio
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -23,7 +24,18 @@ from .auth import verify_request
 from .audio import adjust_pcm_speed, decode_upload_to_audio_data
 from .concurrency import OverloadedError, Priority, parse_priority_headers
 from .config import load_settings
-from .plugin_loader import PluginHost
+from .plugin_loader import (
+    LoadedProvider,
+    ModelPool,
+    PluginHost,
+    ProviderResolutionError,
+    SUPPORTED_KINDS,
+)
+from .voice_settings import (
+    DEFAULT_BLOCKED_VOICE_SETTINGS,
+    VoiceSettingsValidationError,
+    resolve_effective_voice_settings,
+)
 from lib.Logger import log
 
 
@@ -31,6 +43,14 @@ class SpeechRequest(BaseModel):
     model: str | None = None
     input: str = Field(min_length=1)
     voice: str | None = None
+    voice_settings: dict[str, Any] | None = None
+    response_format: Literal["wav", "pcm"] | None = None
+    speed: float | None = Field(default=None, ge=0.25, le=4.0)
+
+
+class CustomSpeechRequest(BaseModel):
+    text: str = Field(min_length=1)
+    voice_settings: dict[str, Any] | None = None
     response_format: Literal["wav", "pcm"] | None = None
     speed: float | None = Field(default=None, ge=0.25, le=4.0)
 
@@ -38,6 +58,10 @@ class SpeechRequest(BaseModel):
 class EmbeddingsRequest(BaseModel):
     input: str | list[str]
     model: str | None = None
+
+
+class CustomEmbeddingsRequest(BaseModel):
+    input: str | list[str]
 
 
 settings: dict[str, Any] = {}
@@ -154,7 +178,7 @@ class RequestInstrumentationMiddleware:
                 )
 
 
-app = FastAPI(title="COVAS Plugin Host", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="COVAS Plugin Host", version="0.3.0", lifespan=lifespan)
 app.add_middleware(RequestInstrumentationMiddleware)
 
 
@@ -169,16 +193,71 @@ def _finite_embedding(values: list[float]) -> list[float]:
     return [float(value) if math.isfinite(float(value)) else 0.0 for value in values]
 
 
+def _audio_duration_sec(audio: Any) -> float | None:
+    frame_data = getattr(audio, "frame_data", None)
+    sample_rate = getattr(audio, "sample_rate", None)
+    sample_width = getattr(audio, "sample_width", None)
+    if isinstance(frame_data, (bytes, bytearray)) and sample_rate and sample_width:
+        denom = float(sample_rate) * float(sample_width)
+        if denom > 0:
+            return round(len(frame_data) / denom, 3)
+    return None
+
+
+def _resolve_target(
+    current: PluginHost,
+    kind: str,
+    *,
+    plugin_ref: str | None = None,
+    model_ref: str | None = None,
+) -> tuple[LoadedProvider | None, ModelPool | None, Any | None, str | None]:
+    """Resolve a target provider for either multi-plugin hosts or legacy test fakes."""
+    loaded_map = getattr(current, "loaded_providers", None)
+    if isinstance(loaded_map, dict) and hasattr(current, "get_provider") and hasattr(current, "resolve_provider"):
+        if plugin_ref is not None:
+            if not model_ref:
+                raise HTTPException(status_code=404, detail=f"{kind.upper()} model not specified")
+            provider = current.get_provider(kind, plugin_ref, model_ref)
+            if provider is None:
+                raise HTTPException(status_code=404, detail=f"{kind.upper()} provider not loaded: {plugin_ref}/{model_ref}")
+            return provider, provider.pool, provider.primary_model, provider.canonical_id
+        try:
+            provider = current.resolve_provider(kind, model_ref)
+        except ProviderResolutionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        return provider, provider.pool, provider.primary_model, provider.canonical_id
+
+    # Legacy FakeHost compatibility path
+    fallback_model = getattr(current, f"{kind}_model", None)
+    if fallback_model is None:
+        raise HTTPException(status_code=503, detail=f"{kind.upper()} model is not available")
+    configured_provider = settings.get(kind, {}).get("provider")
+    requested = model_ref or configured_provider
+    if plugin_ref is not None:
+        if configured_provider and model_ref != configured_provider:
+            raise HTTPException(status_code=404, detail=f"{kind.upper()} model not loaded: {plugin_ref}/{model_ref}")
+    elif requested and configured_provider and requested != configured_provider:
+        if not ("/" in requested and requested.split("/", 1)[1] == configured_provider):
+            raise HTTPException(status_code=404, detail=f"{kind.upper()} model not loaded: {requested}")
+    pools = getattr(current, "model_pools", {})
+    pool = pools.get(kind) if isinstance(pools, dict) else None
+    return None, pool, fallback_model, requested
+
+
 def _acquire_inference_slot(
     current: PluginHost,
     kind: str,
     priority: Priority,
     fail_fast: bool,
+    *,
+    pool: ModelPool | None = None,
+    fallback_model: Any | None = None,
 ) -> tuple[Any, Callable[[], None]]:
-    """Acquire host-wide concurrency slot and modality model instance atomically."""
+    """Acquire host-wide concurrency slot and modality/provider model instance atomically."""
     limiter = getattr(current, "request_limiter", None)
-    pools = getattr(current, "model_pools", {})
-    pool = pools.get(kind) if isinstance(pools, dict) else None
+    if pool is None and fallback_model is None:
+        pools = getattr(current, "model_pools", {})
+        pool = pools.get(kind) if isinstance(pools, dict) else None
 
     acquired_limiter = False
     model: Any = None
@@ -188,7 +267,7 @@ def _acquire_inference_slot(
             acquired_limiter = True
 
         if pool is None:
-            model = getattr(current, f"{kind}_model", None)
+            model = fallback_model if fallback_model is not None else getattr(current, f"{kind}_model", None)
             if model is None:
                 raise HTTPException(status_code=503, detail=f"{kind.upper()} model is not available")
         else:
@@ -228,23 +307,28 @@ def _transcribe(
     language: str | None,
     prompt: str | None,
     model: Any | None = None,
+    extra_options: dict[str, Any] | None = None,
 ) -> str:
     model = model or _host().stt_model
     if model is None:
         raise HTTPException(status_code=503, detail="STT model is not available")
 
-    options = {
-        key: value
-        for key, value in {"language": language, "prompt": prompt}.items()
-        if value and value.strip()
-    }
+    options: dict[str, Any] = {}
+    if extra_options:
+        for key, value in extra_options.items():
+            if value is not None and (not isinstance(value, str) or value.strip()):
+                options[key] = value
+    for key, value in {"language": language, "prompt": prompt}.items():
+        if value and value.strip():
+            options[key] = value
+
     if not options:
         return model.transcribe(audio)
 
     parameters = inspect.signature(model.transcribe).parameters
     accepts_extra_keywords = any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
     unsupported = [key for key in options if key not in parameters and not accepts_extra_keywords]
-    if "prompt" in unsupported:
+    if "prompt" in unsupported and not (extra_options and "prompt" in extra_options):
         options.pop("prompt")
         unsupported.remove("prompt")
     if unsupported:
@@ -255,8 +339,18 @@ def _transcribe(
     return model.transcribe(audio, **options)
 
 
-def _start_speech_iterator(model: Any, text: str, voice: str, speed: float) -> Iterator[bytes]:
-    return iter(adjust_pcm_speed(model.synthesize(text, voice), speed))
+def _start_speech_iterator(
+    model: Any,
+    text: str,
+    voice: str,
+    speed: float,
+    voice_settings: dict[str, Any] | None = None,
+) -> Iterator[bytes]:
+    if voice_settings is not None and hasattr(model, "synthesize_with_settings"):
+        stream = model.synthesize_with_settings(text, voice_settings)
+    else:
+        stream = model.synthesize(text, voice)
+    return iter(adjust_pcm_speed(stream, speed))
 
 
 async def _stream_audio(
@@ -267,6 +361,7 @@ async def _stream_audio(
     speed: float,
     include_wav_header: bool,
     release_slot: Callable[[], None],
+    voice_settings: dict[str, Any] | None = None,
 ) -> Any:
     iterator: Iterator[bytes] | None = None
     loop = asyncio.get_running_loop()
@@ -275,7 +370,15 @@ async def _stream_audio(
     try:
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-stream") as executor:
             try:
-                iterator = await loop.run_in_executor(executor, _start_speech_iterator, model, text, voice, speed)
+                iterator = await loop.run_in_executor(
+                    executor,
+                    _start_speech_iterator,
+                    model,
+                    text,
+                    voice,
+                    speed,
+                    voice_settings,
+                )
                 if include_wav_header:
                     from .audio import wav_stream_header
 
@@ -299,6 +402,130 @@ async def _stream_audio(
         release_slot()
 
 
+def _resolve_tts_voice_and_settings(
+    provider: LoadedProvider | None,
+    *,
+    request_voice_settings: dict[str, Any] | None,
+    explicit_voice: str | None,
+    response_format: Literal["wav", "pcm"] | None,
+) -> tuple[str, dict[str, Any] | None, str]:
+    configured_tts = settings.get("tts", {})
+    if provider is not None:
+        vs_cfg = provider.provider_config.get("voice_settings")
+        vs_defaults = vs_cfg.get("defaults", {}) if isinstance(vs_cfg, dict) and isinstance(vs_cfg.get("defaults"), dict) else {}
+        if provider.provider_config.get("voice") and "voice" not in vs_defaults:
+            vs_defaults = {**vs_defaults, "voice": provider.provider_config["voice"]}
+        try:
+            resolved_settings = resolve_effective_voice_settings(
+                raw_grids=provider.raw_voice_settings_config,
+                filtered_grids=provider.filtered_voice_settings_config,
+                plugin_settings=provider.plugin_settings,
+                provider_defaults=vs_defaults,
+                request_voice_settings=request_voice_settings,
+                explicit_voice=explicit_voice,
+                blocked_keys=provider.blocked_voice_settings,
+                allowed_keys=provider.allowed_voice_settings,
+            )
+        except VoiceSettingsValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        voice = str(resolved_settings.get("voice") or "")
+        if not voice and not provider.raw_voice_settings_config:
+            raise HTTPException(status_code=422, detail="TTS voice must be specified in the request or settings")
+        resolved_format = response_format or str(
+            provider.provider_config.get("response_format") or configured_tts.get("response_format") or "wav"
+        )
+        return voice, resolved_settings, resolved_format
+
+    # Legacy FakeHost path
+    global_blocked = DEFAULT_BLOCKED_VOICE_SETTINGS | frozenset(
+        str(k) for k in (settings.get("blocked_voice_settings") or [])
+    )
+    resolved_settings = None
+    if request_voice_settings is not None:
+        try:
+            resolved_settings = resolve_effective_voice_settings(
+                raw_grids=[],
+                filtered_grids=[],
+                plugin_settings={},
+                provider_defaults={"voice": configured_tts["voice"]} if configured_tts.get("voice") else {},
+                request_voice_settings=request_voice_settings,
+                explicit_voice=explicit_voice,
+                blocked_keys=global_blocked,
+            )
+        except VoiceSettingsValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        voice = str(resolved_settings.get("voice") or "")
+    else:
+        voice = explicit_voice or str(configured_tts.get("voice") or "")
+
+    if not voice:
+        raise HTTPException(status_code=422, detail="TTS voice must be specified in the request or settings")
+    resolved_format = response_format or str(configured_tts.get("response_format") or "wav")
+    return voice, resolved_settings, resolved_format
+
+
+async def _execute_tts(
+    request: Request,
+    current: PluginHost,
+    *,
+    provider: LoadedProvider | None,
+    pool: ModelPool | None,
+    fallback_model: Any | None,
+    provider_id_header: str | None,
+    text: str,
+    request_voice_settings: dict[str, Any] | None,
+    explicit_voice: str | None,
+    response_format: Literal["wav", "pcm"] | None,
+    speed: float | None,
+) -> StreamingResponse:
+    voice, resolved_voice_settings, resolved_format = _resolve_tts_voice_and_settings(
+        provider,
+        request_voice_settings=request_voice_settings,
+        explicit_voice=explicit_voice,
+        response_format=response_format,
+    )
+
+    priority, fail_fast = parse_priority_headers(request.headers)
+    tts_model, release_slot = await anyio.to_thread.run_sync(
+        lambda: _acquire_inference_slot(
+            current,
+            "tts",
+            priority,
+            fail_fast,
+            pool=pool,
+            fallback_model=fallback_model,
+        )
+    )
+    try:
+        include_wav_header = resolved_format != "pcm"
+        media_type = "audio/pcm" if resolved_format == "pcm" else "audio/wav"
+        headers = {
+            "X-Audio-Sample-Rate": "24000",
+            "X-Audio-Channels": "1",
+            "X-Audio-Sample-Width": "2",
+        }
+        if provider_id_header:
+            headers["X-Provider-ID"] = provider_id_header
+        return StreamingResponse(
+            _stream_audio(
+                request,
+                tts_model,
+                text,
+                voice,
+                speed or 1.0,
+                include_wav_header,
+                release_slot,
+                voice_settings=resolved_voice_settings,
+            ),
+            media_type=media_type,
+            headers=headers,
+        )
+    except Exception as exc:
+        release_slot()
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 def _host() -> PluginHost:
     if host is None:
         raise HTTPException(status_code=503, detail="Plugin host is not initialized")
@@ -319,10 +546,25 @@ def health() -> dict[str, Any]:
         if provider
     )
     limiter = getattr(current, "request_limiter", None)
+    loaded_map = getattr(current, "loaded_providers", {})
+    loaded_summary = (
+        {
+            prov.canonical_id: {
+                "kind": prov.kind,
+                "plugin": prov.plugin_slug,
+                "model": prov.provider_id,
+                "concurrency": prov.pool.size,
+            }
+            for prov in loaded_map.values()
+        }
+        if isinstance(loaded_map, dict)
+        else {}
+    )
     return {
         "status": "ok" if ready else "degraded",
         "plugins": [loaded.manifest.__dict__ for loaded in current.plugins],
         "providers": current.model_list(),
+        "loaded_providers": loaded_summary,
         "failed_plugins": current.failed_plugins,
         "stt_ready": current.stt_model is not None,
         "tts_ready": current.tts_model is not None,
@@ -334,6 +576,176 @@ def health() -> dict[str, Any]:
             for kind, pool in getattr(current, "model_pools", {}).items()
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Custom COVAS Plugin Host API (`/api/v1/...`, modality-first, auth required)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/v1/catalog")
+def get_catalog(auth: Any = Depends(verify_request)) -> dict[str, Any]:
+    current = _host()
+    if hasattr(current, "catalog"):
+        return current.catalog()
+    return {"defaults": {}, "providers": []}
+
+
+@app.get("/api/v1/{kind}/{plugin}/{model}/schema")
+def get_provider_schema(
+    kind: str,
+    plugin: str,
+    model: str,
+    auth: Any = Depends(verify_request),
+) -> dict[str, Any]:
+    if kind not in SUPPORTED_KINDS:
+        raise HTTPException(status_code=404, detail=f"Unknown modality: {kind}")
+    current = _host()
+    provider, _, _, _ = _resolve_target(current, kind, plugin_ref=plugin, model_ref=model)
+    if provider is None:
+        raise HTTPException(status_code=404, detail=f"{kind.upper()} provider schema unavailable: {plugin}/{model}")
+    return provider.catalog_entry()
+
+
+@app.post("/api/v1/tts/{plugin}/{model}")
+async def custom_create_speech(
+    plugin: str,
+    model: str,
+    request: Request,
+    speech_request: CustomSpeechRequest,
+    auth: Any = Depends(verify_request),
+) -> StreamingResponse:
+    current = _host()
+    provider, pool, fallback_model, canonical_id = _resolve_target(
+        current, "tts", plugin_ref=plugin, model_ref=model
+    )
+    return await _execute_tts(
+        request,
+        current,
+        provider=provider,
+        pool=pool,
+        fallback_model=fallback_model,
+        provider_id_header=canonical_id,
+        text=speech_request.text,
+        request_voice_settings=speech_request.voice_settings,
+        explicit_voice=None,
+        response_format=speech_request.response_format,
+        speed=speech_request.speed,
+    )
+
+
+@app.post("/api/v1/stt/{plugin}/{model}")
+async def custom_create_transcription(
+    plugin: str,
+    model: str,
+    request: Request,
+    file: UploadFile = File(...),
+    language: str | None = Form(default=None),
+    prompt: str | None = Form(default=None),
+    stt_settings: str | None = Form(default=None, alias="settings"),
+    auth: Any = Depends(verify_request),
+) -> Response:
+    current = _host()
+    provider, pool, fallback_model, canonical_id = _resolve_target(
+        current, "stt", plugin_ref=plugin, model_ref=model
+    )
+
+    extra_options: dict[str, Any] | None = None
+    if stt_settings is not None and stt_settings.strip():
+        try:
+            parsed = json.loads(stt_settings)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="STT 'settings' form field must be valid JSON") from exc
+        if not isinstance(parsed, dict):
+            raise HTTPException(status_code=422, detail="STT 'settings' form field must be a JSON object")
+        extra_options = parsed
+
+    priority, fail_fast = parse_priority_headers(request.headers)
+    data = await file.read()
+    try:
+        audio = decode_upload_to_audio_data(data, file.filename)
+        duration_sec = _audio_duration_sec(audio)
+        stt_model, release_slot = await anyio.to_thread.run_sync(
+            lambda: _acquire_inference_slot(
+                current,
+                "stt",
+                priority,
+                fail_fast,
+                pool=pool,
+                fallback_model=fallback_model,
+            )
+        )
+        try:
+            text = await anyio.to_thread.run_sync(_transcribe, audio, language, prompt, stt_model, extra_options)
+        finally:
+            release_slot()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    payload: dict[str, Any] = {
+        "text": text,
+        "provider": canonical_id or f"{plugin}/{model}",
+    }
+    headers: dict[str, str] = {}
+    if canonical_id:
+        headers["X-Provider-ID"] = canonical_id
+    if duration_sec is not None:
+        payload["audio_duration_sec"] = duration_sec
+        headers["X-Audio-Duration-Sec"] = str(duration_sec)
+    return JSONResponse(payload, headers=headers)
+
+
+@app.post("/api/v1/embeddings/{plugin}/{model}")
+async def custom_create_embeddings(
+    plugin: str,
+    model: str,
+    http_request: Request,
+    request: CustomEmbeddingsRequest,
+    auth: Any = Depends(verify_request),
+) -> dict[str, Any]:
+    current = _host()
+    _, pool, fallback_model, canonical_id = _resolve_target(
+        current, "embedding", plugin_ref=plugin, model_ref=model
+    )
+    priority, fail_fast = parse_priority_headers(http_request.headers)
+    inputs = request.input if isinstance(request.input, list) else [request.input]
+
+    def _run_embeddings(embedding_model: Any) -> tuple[str | None, list[list[float]]]:
+        vectors: list[list[float]] = []
+        resolved_model = model
+        for input_text in inputs:
+            resolved_model, embedding = embedding_model.create_embedding(input_text)
+            vectors.append(_finite_embedding(embedding))
+        return resolved_model, vectors
+
+    embedding_model, release_slot = await anyio.to_thread.run_sync(
+        lambda: _acquire_inference_slot(
+            current,
+            "embedding",
+            priority,
+            fail_fast,
+            pool=pool,
+            fallback_model=fallback_model,
+        )
+    )
+    try:
+        model_name, vectors = await anyio.to_thread.run_sync(_run_embeddings, embedding_model)
+    finally:
+        release_slot()
+
+    return {
+        "provider": canonical_id or f"{plugin}/{model}",
+        "model": model_name,
+        "dimensions": len(vectors[0]) if vectors else 0,
+        "embeddings": vectors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-Compatible Fallback API (`/v1/...`, best-effort `<plugin>/<model>`)
+# ---------------------------------------------------------------------------
 
 
 @app.get("/v1/models")
@@ -352,19 +764,22 @@ async def create_transcription(
     auth: Any = Depends(verify_request),
 ) -> Response:
     current = _host()
-    if current.stt_model is None:
-        raise HTTPException(status_code=503, detail="STT model is not available")
-
-    requested_model = model or settings.get("stt", {}).get("provider")
-    if requested_model and requested_model != settings.get("stt", {}).get("provider"):
-        raise HTTPException(status_code=404, detail=f"STT model not loaded: {requested_model}")
+    _, pool, fallback_model, canonical_id = _resolve_target(current, "stt", model_ref=model)
 
     priority, fail_fast = parse_priority_headers(request.headers)
     data = await file.read()
     try:
         audio = decode_upload_to_audio_data(data, file.filename)
+        duration_sec = _audio_duration_sec(audio)
         stt_model, release_slot = await anyio.to_thread.run_sync(
-            _acquire_inference_slot, current, "stt", priority, fail_fast
+            lambda: _acquire_inference_slot(
+                current,
+                "stt",
+                priority,
+                fail_fast,
+                pool=pool,
+                fallback_model=fallback_model,
+            )
         )
         try:
             text = await anyio.to_thread.run_sync(_transcribe, audio, language, prompt, stt_model)
@@ -375,9 +790,14 @@ async def create_transcription(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    headers: dict[str, str] = {}
+    if canonical_id:
+        headers["X-Provider-ID"] = canonical_id
+    if duration_sec is not None:
+        headers["X-Audio-Duration-Sec"] = str(duration_sec)
     if response_format == "text":
-        return PlainTextResponse(text)
-    return JSONResponse({"text": text})
+        return PlainTextResponse(text, headers=headers)
+    return JSONResponse({"text": text}, headers=headers)
 
 
 @app.post("/v1/audio/speech")
@@ -387,41 +807,20 @@ async def create_speech(
     auth: Any = Depends(verify_request),
 ) -> StreamingResponse:
     current = _host()
-    if current.tts_model is None:
-        raise HTTPException(status_code=503, detail="TTS model is not available")
-
-    configured_tts = settings.get("tts", {})
-    requested_model = speech_request.model or configured_tts.get("provider")
-    if requested_model and requested_model != configured_tts.get("provider"):
-        raise HTTPException(status_code=404, detail=f"TTS model not loaded: {requested_model}")
-
-    voice = speech_request.voice or configured_tts.get("voice")
-    if not voice:
-        raise HTTPException(status_code=422, detail="TTS voice must be specified in the request or settings")
-    response_format = speech_request.response_format or configured_tts.get("response_format", "wav")
-
-    priority, fail_fast = parse_priority_headers(request.headers)
-    tts_model, release_slot = await anyio.to_thread.run_sync(
-        _acquire_inference_slot, current, "tts", priority, fail_fast
+    provider, pool, fallback_model, canonical_id = _resolve_target(current, "tts", model_ref=speech_request.model)
+    return await _execute_tts(
+        request,
+        current,
+        provider=provider,
+        pool=pool,
+        fallback_model=fallback_model,
+        provider_id_header=canonical_id,
+        text=speech_request.input,
+        request_voice_settings=speech_request.voice_settings,
+        explicit_voice=speech_request.voice,
+        response_format=speech_request.response_format,
+        speed=speech_request.speed,
     )
-    try:
-        include_wav_header = response_format != "pcm"
-        media_type = "audio/pcm" if response_format == "pcm" else "audio/wav"
-        return StreamingResponse(
-            _stream_audio(
-                request,
-                tts_model,
-                speech_request.input,
-                voice,
-                speech_request.speed or 1.0,
-                include_wav_header,
-                release_slot,
-            ),
-            media_type=media_type,
-        )
-    except Exception as exc:
-        release_slot()
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/v1/embeddings")
@@ -431,20 +830,14 @@ async def create_embeddings(
     auth: Any = Depends(verify_request),
 ) -> dict[str, Any]:
     current = _host()
-    if current.embedding_model is None:
-        raise HTTPException(status_code=503, detail="Embedding model is not available")
-
-    configured_embedding = settings.get("embedding", {})
-    requested_model = request.model or configured_embedding.get("provider")
-    if requested_model and requested_model != configured_embedding.get("provider"):
-        raise HTTPException(status_code=404, detail=f"Embedding model not loaded: {requested_model}")
+    _, pool, fallback_model, canonical_id = _resolve_target(current, "embedding", model_ref=request.model)
 
     priority, fail_fast = parse_priority_headers(http_request.headers)
     inputs = request.input if isinstance(request.input, list) else [request.input]
 
     def _run_embeddings(embedding_model: Any) -> tuple[str | None, list[dict[str, Any]]]:
         items: list[dict[str, Any]] = []
-        resolved_model = requested_model
+        resolved_model = request.model or canonical_id
         for index, input_text in enumerate(inputs):
             resolved_model, embedding = embedding_model.create_embedding(input_text)
             items.append(
@@ -457,7 +850,14 @@ async def create_embeddings(
         return resolved_model, items
 
     embedding_model, release_slot = await anyio.to_thread.run_sync(
-        _acquire_inference_slot, current, "embedding", priority, fail_fast
+        lambda: _acquire_inference_slot(
+            current,
+            "embedding",
+            priority,
+            fail_fast,
+            pool=pool,
+            fallback_model=fallback_model,
+        )
     )
     try:
         model_name, data = await anyio.to_thread.run_sync(_run_embeddings, embedding_model)

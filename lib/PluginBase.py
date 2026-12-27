@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
-from typing import Any, ClassVar, cast
+from typing import Any, Callable, ClassVar, cast
 
-from .PluginSettingDefinitions import ModelProviderDefinition, PluginSettings
+from .PluginSettingDefinitions import ModelProviderDefinition, PluginSettings, SelectOption
 
 
 class PluginManifest:
@@ -31,12 +31,20 @@ class PluginBase(ABC):
     @abstractmethod
     def __init__(self, plugin_manifest: PluginManifest):
         self.plugin_manifest = plugin_manifest
+        self.active_model_providers: dict[str, str] = {}
+        self.notify_settings_updated: Callable[[], None] = lambda: None
 
     def on_chat_start(self, helper: Any):
         pass
 
     def on_chat_stop(self, helper: Any):
         pass
+
+    def on_settings_changed(self) -> None:
+        pass
+
+    def search_settings_options(self, callback: str, query: str, limit: int) -> list[SelectOption]:
+        return []
 
     def migrate_settings(self, settings: dict[str, Any], from_version: int) -> None:
         """Migrate settings from one schema version to the next."""
