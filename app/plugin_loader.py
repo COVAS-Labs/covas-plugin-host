@@ -1,16 +1,25 @@
 from __future__ import annotations
 
+import heapq
 import importlib
 import json
 import os
 import queue
 import sys
+import threading
 import traceback
+from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
+from .concurrency import (
+    OverloadedError,
+    PRIORITY_RANK,
+    Priority,
+    PriorityConcurrencyLimiter,
+)
 from lib.Logger import log
 from lib.Models import EmbeddingModel, STTModel, TTSModel
 from lib.PluginBase import PluginBase, PluginManifest
@@ -31,30 +40,80 @@ class ProviderRecord:
     provider: ModelProviderDefinition
 
 
+@dataclass(order=True)
+class _ModelWaiter:
+    rank: int
+    seq: int
+    event: threading.Event = field(compare=False, default_factory=threading.Event)
+    cancelled: bool = field(compare=False, default=False)
+    model: STTModel | TTSModel | EmbeddingModel | None = field(compare=False, default=None)
+
+
 class ModelPool:
-    """A fixed set of independently created model instances leased per request."""
+    """A fixed set of independently created model instances leased per request with priority queueing."""
 
     def __init__(self, models: list[STTModel | TTSModel | EmbeddingModel]):
         if not models:
             raise ValueError("A model pool must contain at least one model")
         self.models = models
-        self._available: queue.Queue[STTModel | TTSModel | EmbeddingModel] = queue.Queue(maxsize=len(models))
-        for model in models:
-            self._available.put_nowait(model)
+        self._available: deque[STTModel | TTSModel | EmbeddingModel] = deque(models)
+        self._waiters: list[_ModelWaiter] = []
+        self._seq = 0
+        self._lock = threading.Lock()
 
     @property
     def size(self) -> int:
         return len(self.models)
 
-    def acquire(self, timeout: float | None = None) -> STTModel | TTSModel | EmbeddingModel:
-        return self._available.get(timeout=timeout)
+    def acquire(
+        self,
+        timeout: float | None = None,
+        *,
+        priority: Priority = "realtime",
+        fail_fast: bool = False,
+    ) -> STTModel | TTSModel | EmbeddingModel:
+        rank = PRIORITY_RANK.get(priority, 0)
+        with self._lock:
+            while self._waiters and self._waiters[0].cancelled:
+                heapq.heappop(self._waiters)
+            if self._available and not self._waiters:
+                return self._available.popleft()
+            if fail_fast:
+                raise OverloadedError(f"Model pool exhausted ({self.size}/{self.size} in use)")
+            self._seq += 1
+            waiter = _ModelWaiter(rank=rank, seq=self._seq)
+            heapq.heappush(self._waiters, waiter)
+
+        acquired = waiter.event.wait(timeout=timeout)
+        if acquired and waiter.model is not None:
+            return waiter.model
+
+        with self._lock:
+            if waiter.model is not None:
+                return waiter.model
+            waiter.cancelled = True
+        raise queue.Empty
 
     def release(self, model: STTModel | TTSModel | EmbeddingModel) -> None:
-        self._available.put(model)
+        with self._lock:
+            while self._waiters:
+                waiter = heapq.heappop(self._waiters)
+                if waiter.cancelled:
+                    continue
+                waiter.model = model
+                waiter.event.set()
+                return
+            self._available.append(model)
 
     @contextmanager
-    def lease(self) -> Iterator[STTModel | TTSModel | EmbeddingModel]:
-        model = self.acquire()
+    def lease(
+        self,
+        *,
+        priority: Priority = "realtime",
+        fail_fast: bool = False,
+        timeout: float | None = None,
+    ) -> Iterator[STTModel | TTSModel | EmbeddingModel]:
+        model = self.acquire(timeout=timeout, priority=priority, fail_fast=fail_fast)
         try:
             yield model
         finally:
@@ -63,6 +122,7 @@ class ModelPool:
 
 class PluginHost:
     MAX_MODEL_CONCURRENCY = 64
+    MAX_HOST_CONCURRENCY = 256
 
     def __init__(self, plugins_dir: str | Path, settings: dict[str, Any]):
         self.plugins_dir = Path(plugins_dir)
@@ -71,9 +131,25 @@ class PluginHost:
         self.providers: list[ProviderRecord] = []
         self.failed_plugins: list[dict[str, Any]] = []
         self.model_pools: dict[str, ModelPool | None] = {"stt": None, "tts": None, "embedding": None}
+        self.request_limiter: PriorityConcurrencyLimiter | None = self._build_request_limiter(settings)
         self.stt_model: STTModel | None = None
         self.tts_model: TTSModel | None = None
         self.embedding_model: EmbeddingModel | None = None
+
+    @classmethod
+    def _build_request_limiter(cls, settings: dict[str, Any]) -> PriorityConcurrencyLimiter | None:
+        raw_limit = settings.get("max_concurrent_requests")
+        if raw_limit is None:
+            return None
+        if (
+            isinstance(raw_limit, bool)
+            or not isinstance(raw_limit, int)
+            or not 1 <= raw_limit <= cls.MAX_HOST_CONCURRENCY
+        ):
+            raise ValueError(
+                f"max_concurrent_requests must be an integer between 1 and {cls.MAX_HOST_CONCURRENCY}"
+            )
+        return PriorityConcurrencyLimiter(raw_limit)
 
     def load(self) -> "PluginHost":
         plugins_dir = self.plugins_dir.resolve()

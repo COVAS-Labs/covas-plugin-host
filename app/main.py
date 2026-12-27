@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import contextlib
 import inspect
 import math
+import threading
 import time
 from uuid import uuid4
 from collections.abc import Iterable, Iterator
@@ -20,6 +21,7 @@ from starlette.datastructures import MutableHeaders
 
 from .auth import verify_request
 from .audio import adjust_pcm_speed, decode_upload_to_audio_data
+from .concurrency import OverloadedError, Priority, parse_priority_headers
 from .config import load_settings
 from .plugin_loader import PluginHost
 from lib.Logger import log
@@ -152,7 +154,7 @@ class RequestInstrumentationMiddleware:
                 )
 
 
-app = FastAPI(title="COVAS Plugin Host", version="0.1.1", lifespan=lifespan)
+app = FastAPI(title="COVAS Plugin Host", version="0.2.0", lifespan=lifespan)
 app.add_middleware(RequestInstrumentationMiddleware)
 
 
@@ -167,16 +169,58 @@ def _finite_embedding(values: list[float]) -> list[float]:
     return [float(value) if math.isfinite(float(value)) else 0.0 for value in values]
 
 
-@contextmanager
-def _leased_model(current: PluginHost, kind: str) -> Any:
+def _acquire_inference_slot(
+    current: PluginHost,
+    kind: str,
+    priority: Priority,
+    fail_fast: bool,
+) -> tuple[Any, Callable[[], None]]:
+    """Acquire host-wide concurrency slot and modality model instance atomically."""
+    limiter = getattr(current, "request_limiter", None)
     pools = getattr(current, "model_pools", {})
     pool = pools.get(kind) if isinstance(pools, dict) else None
-    if pool is None:
-        yield getattr(current, f"{kind}_model", None)
-        return
 
-    with pool.lease() as model:
-        yield model
+    acquired_limiter = False
+    model: Any = None
+    try:
+        if limiter is not None:
+            limiter.acquire(priority=priority, fail_fast=fail_fast)
+            acquired_limiter = True
+
+        if pool is None:
+            model = getattr(current, f"{kind}_model", None)
+            if model is None:
+                raise HTTPException(status_code=503, detail=f"{kind.upper()} model is not available")
+        else:
+            model = pool.acquire(priority=priority, fail_fast=fail_fast)
+    except OverloadedError as exc:
+        if acquired_limiter and limiter is not None:
+            limiter.release()
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+            headers={"Retry-After": "1"},
+        ) from exc
+    except Exception:
+        if acquired_limiter and limiter is not None:
+            limiter.release()
+        raise
+
+    released = False
+    release_lock = threading.Lock()
+
+    def release() -> None:
+        nonlocal released
+        with release_lock:
+            if released:
+                return
+            released = True
+        if pool is not None and model is not None:
+            pool.release(model)
+        if acquired_limiter and limiter is not None:
+            limiter.release()
+
+    return model, release
 
 
 def _transcribe(
@@ -211,39 +255,48 @@ def _transcribe(
     return model.transcribe(audio, **options)
 
 
-def _speech_chunks(current: PluginHost, text: str, voice: str, speed: float) -> Iterable[bytes]:
-    with _leased_model(current, "tts") as model:
-        if model is None:
-            raise HTTPException(status_code=503, detail="TTS model is not available")
-        yield from adjust_pcm_speed(model.synthesize(text, voice), speed)
+def _start_speech_iterator(model: Any, text: str, voice: str, speed: float) -> Iterator[bytes]:
+    return iter(adjust_pcm_speed(model.synthesize(text, voice), speed))
 
 
-async def _stream_audio(request: Request, chunks: Iterable[bytes], include_wav_header: bool) -> Any:
-    iterator = iter(chunks)
-    close = getattr(iterator, "close", None)
+async def _stream_audio(
+    request: Request,
+    model: Any,
+    text: str,
+    voice: str,
+    speed: float,
+    include_wav_header: bool,
+    release_slot: Callable[[], None],
+) -> Any:
+    iterator: Iterator[bytes] | None = None
     loop = asyncio.get_running_loop()
-    # Generators may hold thread-owned locks across yields. Keep every next()
-    # and close() for this response on the same worker thread.
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-stream") as executor:
-        try:
-            if include_wav_header:
-                from .audio import wav_stream_header
+    # Generators may hold thread-owned locks across yields. Keep creation,
+    # every next(), and close() for this response on the same worker thread.
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-stream") as executor:
+            try:
+                iterator = await loop.run_in_executor(executor, _start_speech_iterator, model, text, voice, speed)
+                if include_wav_header:
+                    from .audio import wav_stream_header
 
-                yield wav_stream_header()
+                    yield wav_stream_header()
 
-            while True:
-                if await request.is_disconnected():
-                    break
+                while True:
+                    if await request.is_disconnected():
+                        break
 
-                has_chunk, chunk = await loop.run_in_executor(executor, _next_chunk, iterator)
-                if not has_chunk:
-                    break
-                if chunk:
-                    yield chunk
-        finally:
-            if close is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.shield(loop.run_in_executor(executor, close))
+                    has_chunk, chunk = await loop.run_in_executor(executor, _next_chunk, iterator)
+                    if not has_chunk:
+                        break
+                    if chunk:
+                        yield chunk
+            finally:
+                close = getattr(iterator, "close", None) if iterator is not None else None
+                if close is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(loop.run_in_executor(executor, close))
+    finally:
+        release_slot()
 
 
 def _host() -> PluginHost:
@@ -265,6 +318,7 @@ def health() -> dict[str, Any]:
         for kind, provider in configured_models.items()
         if provider
     )
+    limiter = getattr(current, "request_limiter", None)
     return {
         "status": "ok" if ready else "degraded",
         "plugins": [loaded.manifest.__dict__ for loaded in current.plugins],
@@ -273,6 +327,8 @@ def health() -> dict[str, Any]:
         "stt_ready": current.stt_model is not None,
         "tts_ready": current.tts_model is not None,
         "embedding_ready": current.embedding_model is not None,
+        "max_concurrent_requests": limiter.limit if limiter is not None else None,
+        "active_requests": limiter.active if limiter is not None else 0,
         "model_concurrency": {
             kind: pool.size if pool is not None else 0
             for kind, pool in getattr(current, "model_pools", {}).items()
@@ -287,6 +343,7 @@ def list_models(auth: Any = Depends(verify_request)) -> dict[str, Any]:
 
 @app.post("/v1/audio/transcriptions")
 async def create_transcription(
+    request: Request,
     file: UploadFile = File(...),
     model: str | None = Form(default=None),
     language: str | None = Form(default=None),
@@ -302,21 +359,17 @@ async def create_transcription(
     if requested_model and requested_model != settings.get("stt", {}).get("provider"):
         raise HTTPException(status_code=404, detail=f"STT model not loaded: {requested_model}")
 
+    priority, fail_fast = parse_priority_headers(request.headers)
     data = await file.read()
     try:
         audio = decode_upload_to_audio_data(data, file.filename)
-        model_pool = getattr(current, "model_pools", {}).get("stt")
-        if model_pool is None:
-            model = current.stt_model
-            if model is None:
-                raise HTTPException(status_code=503, detail="STT model is not available")
-            text = await anyio.to_thread.run_sync(_transcribe, audio, language, prompt, model)
-        else:
-            model = await anyio.to_thread.run_sync(model_pool.acquire)
-            try:
-                text = await anyio.to_thread.run_sync(_transcribe, audio, language, prompt, model)
-            finally:
-                model_pool.release(model)
+        stt_model, release_slot = await anyio.to_thread.run_sync(
+            _acquire_inference_slot, current, "stt", priority, fail_fast
+        )
+        try:
+            text = await anyio.to_thread.run_sync(_transcribe, audio, language, prompt, stt_model)
+        finally:
+            release_slot()
     except HTTPException:
         raise
     except Exception as exc:
@@ -328,7 +381,7 @@ async def create_transcription(
 
 
 @app.post("/v1/audio/speech")
-def create_speech(
+async def create_speech(
     request: Request,
     speech_request: SpeechRequest,
     auth: Any = Depends(verify_request),
@@ -347,17 +400,33 @@ def create_speech(
         raise HTTPException(status_code=422, detail="TTS voice must be specified in the request or settings")
     response_format = speech_request.response_format or configured_tts.get("response_format", "wav")
 
+    priority, fail_fast = parse_priority_headers(request.headers)
+    tts_model, release_slot = await anyio.to_thread.run_sync(
+        _acquire_inference_slot, current, "tts", priority, fail_fast
+    )
     try:
-        pcm = _speech_chunks(current, speech_request.input, voice, speech_request.speed or 1.0)
-        if response_format == "pcm":
-            return StreamingResponse(_stream_audio(request, pcm, include_wav_header=False), media_type="audio/pcm")
-        return StreamingResponse(_stream_audio(request, pcm, include_wav_header=True), media_type="audio/wav")
+        include_wav_header = response_format != "pcm"
+        media_type = "audio/pcm" if response_format == "pcm" else "audio/wav"
+        return StreamingResponse(
+            _stream_audio(
+                request,
+                tts_model,
+                speech_request.input,
+                voice,
+                speech_request.speed or 1.0,
+                include_wav_header,
+                release_slot,
+            ),
+            media_type=media_type,
+        )
     except Exception as exc:
+        release_slot()
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/v1/embeddings")
-def create_embeddings(
+async def create_embeddings(
+    http_request: Request,
     request: EmbeddingsRequest,
     auth: Any = Depends(verify_request),
 ) -> dict[str, Any]:
@@ -370,21 +439,30 @@ def create_embeddings(
     if requested_model and requested_model != configured_embedding.get("provider"):
         raise HTTPException(status_code=404, detail=f"Embedding model not loaded: {requested_model}")
 
+    priority, fail_fast = parse_priority_headers(http_request.headers)
     inputs = request.input if isinstance(request.input, list) else [request.input]
-    data = []
-    model_name = requested_model
-    with _leased_model(current, "embedding") as embedding_model:
-        if embedding_model is None:
-            raise HTTPException(status_code=503, detail="Embedding model is not available")
+
+    def _run_embeddings(embedding_model: Any) -> tuple[str | None, list[dict[str, Any]]]:
+        items: list[dict[str, Any]] = []
+        resolved_model = requested_model
         for index, input_text in enumerate(inputs):
-            model_name, embedding = embedding_model.create_embedding(input_text)
-            data.append(
+            resolved_model, embedding = embedding_model.create_embedding(input_text)
+            items.append(
                 {
                     "object": "embedding",
                     "embedding": _finite_embedding(embedding),
                     "index": index,
                 }
             )
+        return resolved_model, items
+
+    embedding_model, release_slot = await anyio.to_thread.run_sync(
+        _acquire_inference_slot, current, "embedding", priority, fail_fast
+    )
+    try:
+        model_name, data = await anyio.to_thread.run_sync(_run_embeddings, embedding_model)
+    finally:
+        release_slot()
 
     return {
         "object": "list",

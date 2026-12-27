@@ -9,6 +9,7 @@ from typing import Any
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "plugins_dir": "/app/plugins",
+    "max_concurrent_requests": None,
     "stt": {},
     "tts": {},
     "embedding": {},
@@ -49,6 +50,12 @@ def load_settings() -> dict[str, Any]:
 
     if os.getenv("COVAS_PLUGINS_DIR"):
         settings["plugins_dir"] = os.environ["COVAS_PLUGINS_DIR"]
+    if os.getenv("COVAS_MAX_CONCURRENT_REQUESTS"):
+        raw_max = os.environ["COVAS_MAX_CONCURRENT_REQUESTS"].strip()
+        try:
+            settings["max_concurrent_requests"] = int(raw_max)
+        except ValueError as exc:
+            raise ValueError(f"COVAS_MAX_CONCURRENT_REQUESTS must be an integer: {raw_max!r}") from exc
     if os.getenv("COVAS_STT_PROVIDER"):
         settings.setdefault("stt", {})["provider"] = os.environ["COVAS_STT_PROVIDER"]
     if os.getenv("COVAS_TTS_PROVIDER"):
