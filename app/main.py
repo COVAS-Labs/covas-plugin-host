@@ -17,8 +17,8 @@ from collections.abc import Iterator
 import anyio
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field
-from starlette.datastructures import MutableHeaders
+from pydantic import BaseModel, Field, ValidationError
+from starlette.datastructures import MutableHeaders, UploadFile as StarletteUploadFile
 
 from .auth import verify_request
 from .audio import adjust_pcm_speed, decode_upload_to_audio_data
@@ -33,10 +33,13 @@ from .plugin_loader import (
 )
 from .voice_settings import (
     DEFAULT_BLOCKED_VOICE_SETTINGS,
+    DEFAULT_MAX_REMOTE_FILE_BYTES,
     VoiceSettingsValidationError,
+    editable_voice_fields,
     resolve_effective_voice_settings,
 )
 from lib.Logger import log
+from lib.PluginSettingDefinitions import FileValidationError, PluginFile
 
 
 class SpeechRequest(BaseModel):
@@ -178,7 +181,7 @@ class RequestInstrumentationMiddleware:
                 )
 
 
-app = FastAPI(title="COVAS Plugin Host", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="COVAS Plugin Host", version="0.4.0", lifespan=lifespan)
 app.add_middleware(RequestInstrumentationMiddleware)
 
 
@@ -408,6 +411,7 @@ def _resolve_tts_voice_and_settings(
     request_voice_settings: dict[str, Any] | None,
     explicit_voice: str | None,
     response_format: Literal["wav", "pcm"] | None,
+    uploaded_files: dict[str, PluginFile] | None = None,
 ) -> tuple[str, dict[str, Any] | None, str]:
     configured_tts = settings.get("tts", {})
     if provider is not None:
@@ -424,7 +428,10 @@ def _resolve_tts_voice_and_settings(
                 request_voice_settings=request_voice_settings,
                 explicit_voice=explicit_voice,
                 blocked_keys=provider.blocked_voice_settings,
+                explicitly_denied=provider.explicitly_denied_voice_settings,
                 allowed_keys=provider.allowed_voice_settings,
+                exposed_files=provider.exposed_file_policies,
+                uploaded_files=uploaded_files,
             )
         except VoiceSettingsValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -442,7 +449,7 @@ def _resolve_tts_voice_and_settings(
         str(k) for k in (settings.get("blocked_voice_settings") or [])
     )
     resolved_settings = None
-    if request_voice_settings is not None:
+    if request_voice_settings is not None or uploaded_files:
         try:
             resolved_settings = resolve_effective_voice_settings(
                 raw_grids=[],
@@ -452,6 +459,7 @@ def _resolve_tts_voice_and_settings(
                 request_voice_settings=request_voice_settings,
                 explicit_voice=explicit_voice,
                 blocked_keys=global_blocked,
+                uploaded_files=uploaded_files,
             )
         except VoiceSettingsValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -478,12 +486,14 @@ async def _execute_tts(
     explicit_voice: str | None,
     response_format: Literal["wav", "pcm"] | None,
     speed: float | None,
+    uploaded_files: dict[str, PluginFile] | None = None,
 ) -> StreamingResponse:
     voice, resolved_voice_settings, resolved_format = _resolve_tts_voice_and_settings(
         provider,
         request_voice_settings=request_voice_settings,
         explicit_voice=explicit_voice,
         response_format=response_format,
+        uploaded_files=uploaded_files,
     )
 
     priority, fail_fast = parse_priority_headers(request.headers)
@@ -607,18 +617,101 @@ def get_provider_schema(
     return provider.catalog_entry()
 
 
+async def _parse_custom_speech_request(
+    request: Request,
+    provider: LoadedProvider | None,
+) -> tuple[CustomSpeechRequest, dict[str, PluginFile]]:
+    content_type = (request.headers.get("content-type") or "").lower()
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        payload_data: dict[str, Any] = {}
+        raw_payload = form.get("payload")
+        if isinstance(raw_payload, str) and raw_payload.strip():
+            try:
+                parsed_payload = json.loads(raw_payload)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="Multipart 'payload' field must be valid JSON") from exc
+            if not isinstance(parsed_payload, dict):
+                raise HTTPException(status_code=422, detail="Multipart 'payload' field must be a JSON object")
+            payload_data.update(parsed_payload)
+
+        if "text" not in payload_data and isinstance(form.get("text"), str):
+            payload_data["text"] = form.get("text")
+        if "response_format" not in payload_data and isinstance(form.get("response_format"), str):
+            payload_data["response_format"] = form.get("response_format")
+        if "speed" not in payload_data and isinstance(form.get("speed"), str) and str(form.get("speed")).strip():
+            try:
+                payload_data["speed"] = float(str(form.get("speed")))
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="Multipart 'speed' field must be a number") from exc
+        raw_vs = form.get("voice_settings")
+        if isinstance(raw_vs, str) and raw_vs.strip():
+            try:
+                parsed_vs = json.loads(raw_vs)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="Multipart 'voice_settings' field must be valid JSON") from exc
+            if not isinstance(parsed_vs, dict):
+                raise HTTPException(status_code=422, detail="Multipart 'voice_settings' field must be a JSON object")
+            existing_vs = payload_data.get("voice_settings")
+            payload_data["voice_settings"] = {**(existing_vs if isinstance(existing_vs, dict) else {}), **parsed_vs}
+
+        try:
+            speech_request = CustomSpeechRequest.model_validate(payload_data)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+        filtered_fields = (
+            editable_voice_fields(provider.filtered_voice_settings_config)
+            if provider is not None
+            else {}
+        )
+        uploaded_files: dict[str, PluginFile] = {}
+        for field_name, item in form.multi_items():
+            if not isinstance(item, StarletteUploadFile):
+                continue
+            max_bytes = DEFAULT_MAX_REMOTE_FILE_BYTES
+            field_def = filtered_fields.get(field_name)
+            if isinstance(field_def, dict) and isinstance(field_def.get("max_size_bytes"), int):
+                max_bytes = min(max_bytes, int(field_def["max_size_bytes"]))
+            raw_bytes = await item.read(max_bytes + 1)
+            if len(raw_bytes) > max_bytes:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"File setting '{field_name}' exceeds maximum size ({max_bytes} bytes)",
+                )
+            try:
+                uploaded_files[field_name] = PluginFile.from_bytes(
+                    raw_bytes,
+                    name=item.filename or field_name,
+                    mime_type=item.content_type,
+                )
+            except FileValidationError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return speech_request, uploaded_files
+
+    try:
+        raw_json = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="Invalid JSON request body") from exc
+    try:
+        speech_request = CustomSpeechRequest.model_validate(raw_json)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+    return speech_request, {}
+
+
 @app.post("/api/v1/tts/{plugin}/{model}")
 async def custom_create_speech(
     plugin: str,
     model: str,
     request: Request,
-    speech_request: CustomSpeechRequest,
     auth: Any = Depends(verify_request),
 ) -> StreamingResponse:
     current = _host()
     provider, pool, fallback_model, canonical_id = _resolve_target(
         current, "tts", plugin_ref=plugin, model_ref=model
     )
+    speech_request, uploaded_files = await _parse_custom_speech_request(request, provider)
     return await _execute_tts(
         request,
         current,
@@ -631,6 +724,7 @@ async def custom_create_speech(
         explicit_voice=None,
         response_format=speech_request.response_format,
         speed=speech_request.speed,
+        uploaded_files=uploaded_files or None,
     )
 
 

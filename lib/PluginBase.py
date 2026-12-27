@@ -4,7 +4,15 @@ import json
 from abc import ABC, abstractmethod
 from typing import Any, Callable, ClassVar, cast
 
-from .PluginSettingDefinitions import ModelProviderDefinition, PluginSettings, SelectOption
+from .PluginSettingDefinitions import (
+    ModelProviderDefinition,
+    PluginFile,
+    PluginSettings,
+    SelectOption,
+    SettingsGrid,
+    load_plugin_file,
+    settings_fields,
+)
 
 
 class PluginManifest:
@@ -49,6 +57,24 @@ class PluginBase(ABC):
     def migrate_settings(self, settings: dict[str, Any], from_version: int) -> None:
         """Migrate settings from one schema version to the next."""
         pass
+
+    def get_file_setting(self, key: str) -> PluginFile | None:
+        grids: list[SettingsGrid] = []
+        if self.settings_config is not None:
+            grids.extend(self.settings_config.get("grids", []))
+        for provider in self.model_providers or []:
+            grids.extend(provider.get("settings_config", []))
+            grids.extend(provider.get("voice_settings_config", []))
+        field = next(
+            (
+                item
+                for grid in grids
+                for item in settings_fields(grid.get("fields", []))
+                if item.get("type") == "file" and item.get("key") == key
+            ),
+            None,
+        )
+        return load_plugin_file(self.settings.get(key), dict(field) if field is not None else None)
 
     def create_model(self, provider_id: str, settings: dict[str, Any]):
         raise NotImplementedError(

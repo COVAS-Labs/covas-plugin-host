@@ -24,13 +24,20 @@ from .concurrency import (
 )
 from .voice_settings import (
     DEFAULT_BLOCKED_VOICE_SETTINGS,
+    ExposedFilePolicy,
     filter_voice_settings_config,
+    parse_exposed_file_policies,
     voice_settings_json_schema,
 )
 from lib.Logger import log
 from lib.Models import EmbeddingModel, STTModel, TTSModel
 from lib.PluginBase import PluginBase, PluginManifest
-from lib.PluginSettingDefinitions import ModelProviderDefinition, SettingsGrid
+from lib.PluginSettingDefinitions import (
+    ModelProviderDefinition,
+    SettingsGrid,
+    hydrate_file_settings,
+    settings_fields,
+)
 
 
 SUPPORTED_KINDS = ("stt", "tts", "embedding")
@@ -90,6 +97,8 @@ class LoadedProvider:
     filtered_voice_settings_config: list[SettingsGrid]
     blocked_voice_settings: frozenset[str]
     allowed_voice_settings: frozenset[str] | None
+    explicitly_denied_voice_settings: frozenset[str] = field(default_factory=frozenset)
+    exposed_file_policies: dict[str, ExposedFilePolicy] = field(default_factory=dict)
 
     @property
     def canonical_id(self) -> str:
@@ -416,17 +425,31 @@ class PluginHost:
         vs_cfg = provider_config.get("voice_settings")
         vs_cfg = vs_cfg if isinstance(vs_cfg, dict) else {}
         extra_blocked = vs_cfg.get("deny") or vs_cfg.get("blocked") or []
-        blocked = DEFAULT_BLOCKED_VOICE_SETTINGS | frozenset(str(k) for k in global_blocked) | frozenset(
-            str(k) for k in extra_blocked
-        )
+        explicitly_denied = frozenset(str(k) for k in global_blocked) | frozenset(str(k) for k in extra_blocked)
+        blocked = DEFAULT_BLOCKED_VOICE_SETTINGS | explicitly_denied
         raw_allow = vs_cfg.get("allow")
         allowed = frozenset(str(k) for k in raw_allow) if isinstance(raw_allow, list) else None
+
+        # Opt-in file exposure: global file_settings[plugin or canonical_id] merged with provider voice_settings.files
+        merged_files_cfg: dict[str, Any] = {}
+        global_file_cfg = self.settings.get("file_settings")
+        if isinstance(global_file_cfg, dict):
+            for lookup_key in (record.plugin_slug, record.plugin_guid, record.canonical_id):
+                entry_cfg = global_file_cfg.get(lookup_key)
+                if isinstance(entry_cfg, dict):
+                    merged_files_cfg.update(entry_cfg)
+        provider_files_cfg = vs_cfg.get("files")
+        if isinstance(provider_files_cfg, dict):
+            merged_files_cfg.update(provider_files_cfg)
+        exposed_files = parse_exposed_file_policies(merged_files_cfg)
 
         raw_grids = list(record.provider.get("voice_settings_config") or [])
         filtered_grids = filter_voice_settings_config(
             raw_grids,
             blocked_keys=blocked,
+            explicitly_denied=explicitly_denied,
             allowed_keys=allowed,
+            exposed_files=exposed_files,
         )
 
         return LoadedProvider(
@@ -444,6 +467,8 @@ class PluginHost:
             filtered_voice_settings_config=filtered_grids,
             blocked_voice_settings=blocked,
             allowed_voice_settings=allowed,
+            explicitly_denied_voice_settings=explicitly_denied,
+            exposed_file_policies=exposed_files,
         )
 
     def _create_model_for_record(
@@ -454,7 +479,18 @@ class PluginHost:
     ) -> STTModel | TTSModel | EmbeddingModel:
         kind = record.provider["kind"]
         provider_id = record.provider["id"]
-        model = plugin.create_model(provider_id, plugin_settings)
+        grids: list[SettingsGrid] = []
+        if plugin.settings_config is not None:
+            grids.extend(plugin.settings_config.get("grids", []))
+        grids.extend(record.provider.get("settings_config", []))
+        grids.extend(record.provider.get("voice_settings_config", []))
+        has_file_fields = any(
+            field.get("type") == "file"
+            for grid in grids
+            for field in settings_fields(grid.get("fields", []))
+        )
+        effective_settings = hydrate_file_settings(grids, plugin_settings, strict=True) if has_file_fields else plugin_settings
+        model = plugin.create_model(provider_id, effective_settings)
         expected_types = {
             "stt": STTModel,
             "tts": TTSModel,
