@@ -99,6 +99,7 @@ class LoadedProvider:
     allowed_voice_settings: frozenset[str] | None
     explicitly_denied_voice_settings: frozenset[str] = field(default_factory=frozenset)
     exposed_file_policies: dict[str, ExposedFilePolicy] = field(default_factory=dict)
+    use_short_endpoint: bool = True
 
     @property
     def canonical_id(self) -> str:
@@ -109,6 +110,17 @@ class LoadedProvider:
         return self.pool.models[0]
 
     def catalog_entry(self) -> dict[str, Any]:
+        short_invoke = f"/api/v1/{self.kind}/{self.plugin_slug}"
+        short_schema = f"/api/v1/{self.kind}/{self.plugin_slug}/schema"
+        qualified_invoke = f"/api/v1/{self.kind}/{self.plugin_slug}/{self.provider_id}"
+        qualified_schema = f"/api/v1/{self.kind}/{self.plugin_slug}/{self.provider_id}/schema"
+        endpoints: dict[str, str] = {
+            "invoke": short_invoke if self.use_short_endpoint else qualified_invoke,
+            "schema": short_schema if self.use_short_endpoint else qualified_schema,
+        }
+        if self.use_short_endpoint:
+            endpoints["invoke_qualified"] = qualified_invoke
+            endpoints["schema_qualified"] = qualified_schema
         entry: dict[str, Any] = {
             "id": self.canonical_id,
             "plugin": self.plugin_slug,
@@ -118,10 +130,7 @@ class LoadedProvider:
             "kind": self.kind,
             "label": self.label,
             "concurrency": self.pool.size,
-            "endpoints": {
-                "invoke": f"/api/v1/{self.kind}/{self.plugin_slug}/{self.provider_id}",
-                "schema": f"/api/v1/{self.kind}/{self.plugin_slug}/{self.provider_id}/schema",
-            },
+            "endpoints": endpoints,
         }
         if self.kind == "tts":
             entry["audio"] = {
@@ -260,22 +269,30 @@ class PluginHost:
             raise ValueError(f"{label} must be an integer between 1 and {self.MAX_MODEL_CONCURRENCY}")
         return concurrency
 
-    def _configured_plugin_entry(self, manifest: PluginManifest, folder: Path) -> tuple[str | None, dict[str, Any]]:
-        plugins_cfg = self.settings.get("plugins")
-        if not isinstance(plugins_cfg, dict):
-            return None, {}
-        folder_slug = slugify_plugin_name(folder.name)
-        manifest_slug = slugify_plugin_name(manifest.name or folder.name)
-        for slug, cfg in plugins_cfg.items():
-            if not isinstance(cfg, dict):
-                continue
-            cfg_guid = cfg.get("guid")
-            if cfg_guid and cfg_guid == manifest.guid:
-                return slugify_plugin_name(str(slug)), cfg
-            norm_slug = slugify_plugin_name(str(slug))
-            if not cfg_guid and norm_slug in (folder_slug, manifest_slug):
-                return norm_slug, cfg
-        return None, {}
+    def _find_loaded_plugin_for_config(self, raw_slug: str, plugin_cfg: dict[str, Any]) -> LoadedPlugin | None:
+        cfg_guid = plugin_cfg.get("guid")
+        if cfg_guid:
+            return next((p for p in self.plugins if p.manifest.guid == cfg_guid), None)
+        norm_slug = slugify_plugin_name(raw_slug)
+        for loaded in self.plugins:
+            folder_slug = slugify_plugin_name(loaded.folder.name)
+            manifest_slug = slugify_plugin_name(loaded.manifest.name or loaded.folder.name)
+            if norm_slug in (loaded.slug, folder_slug, manifest_slug):
+                return loaded
+        return None
+
+    def _migrate_plugin_settings_dict(self, plugin: PluginBase, raw_settings: dict[str, Any]) -> dict[str, Any]:
+        migrated = deepcopy(raw_settings)
+        try:
+            settings_version = max(0, int(migrated.get("settings_version", 0)))
+        except (TypeError, ValueError):
+            settings_version = 0
+        target_version = max(0, int(plugin.settings_schema_version))
+        while settings_version < target_version:
+            plugin.migrate_settings(migrated, settings_version)
+            settings_version += 1
+            migrated["settings_version"] = settings_version
+        return migrated
 
     def _allocate_slug(self, base_slug: str) -> str:
         existing = {loaded.slug for loaded in self.plugins}
@@ -300,6 +317,7 @@ class PluginHost:
 
         self._register_providers()
         self._load_configured_providers()
+        self._mark_short_endpoints()
         self._resolve_defaults()
         return self
 
@@ -337,28 +355,14 @@ class PluginHost:
 
             plugin = plugin_class(manifest)
 
-            configured_slug, plugin_cfg = self._configured_plugin_entry(manifest, plugin_dir)
             legacy_settings = self.settings.get("plugin_settings", {}).get(manifest.guid, {})
-            new_settings = plugin_cfg.get("settings") if isinstance(plugin_cfg.get("settings"), dict) else {}
-            merged_settings = {
-                **(legacy_settings if isinstance(legacy_settings, dict) else {}),
-                **new_settings,
-            }
-            plugin.settings = merged_settings
-            previous_settings = dict(plugin.settings)
-            try:
-                settings_version = max(0, int(plugin.settings.get("settings_version", 0)))
-            except (TypeError, ValueError):
-                settings_version = 0
-            target_version = max(0, int(plugin.settings_schema_version))
-            while settings_version < target_version:
-                plugin.migrate_settings(plugin.settings, settings_version)
-                settings_version += 1
-                plugin.settings["settings_version"] = settings_version
-            if plugin.settings != previous_settings:
-                self.settings.setdefault("plugin_settings", {})[manifest.guid] = plugin.settings
+            base_settings = dict(legacy_settings) if isinstance(legacy_settings, dict) else {}
+            migrated = self._migrate_plugin_settings_dict(plugin, base_settings)
+            plugin.settings = migrated
+            if migrated != base_settings:
+                self.settings.setdefault("plugin_settings", {})[manifest.guid] = migrated
 
-            slug = self._allocate_slug(configured_slug or slugify_plugin_name(plugin_dir.name))
+            slug = self._allocate_slug(slugify_plugin_name(plugin_dir.name))
             self.plugins.append(LoadedPlugin(slug=slug, folder=plugin_dir, manifest=manifest, plugin=plugin))
             log("info", f"Loaded plugin {manifest.name} ({manifest.guid}) as '{slug}'")
         except Exception as exc:
@@ -391,35 +395,42 @@ class PluginHost:
                     f"Registered {provider['kind']} provider {loaded.slug}/{provider['id']}",
                 )
 
-    def _effective_plugin_settings(self, loaded: LoadedPlugin) -> dict[str, Any]:
-        # Prefer plugin.settings (already merged + migrated during load), with fallback to plugin_settings[guid].
-        if isinstance(loaded.plugin.settings, dict) and loaded.plugin.settings:
-            return dict(loaded.plugin.settings)
-        raw = self.settings.get("plugin_settings", {}).get(loaded.manifest.guid, {})
-        return dict(raw) if isinstance(raw, dict) else {}
+    def _effective_plugin_settings(self, loaded: LoadedPlugin, override: dict[str, Any] | None = None) -> dict[str, Any]:
+        base = dict(loaded.plugin.settings) if isinstance(loaded.plugin.settings, dict) else {}
+        if not base:
+            raw = self.settings.get("plugin_settings", {}).get(loaded.manifest.guid, {})
+            base = dict(raw) if isinstance(raw, dict) else {}
+        if override:
+            merged = {**base, **override}
+            return self._migrate_plugin_settings_dict(loaded.plugin, merged)
+        return base
 
     def _build_loaded_provider(
         self,
-        record: ProviderRecord,
         *,
+        loaded: LoadedPlugin,
+        alias_slug: str,
+        provider_def: ModelProviderDefinition,
+        provider_id: str,
         concurrency: int,
+        plugin_settings: dict[str, Any],
         provider_config: dict[str, Any],
-    ) -> LoadedProvider | None:
-        loaded = next((item for item in self.plugins if item.manifest.guid == record.plugin_guid), None)
-        if loaded is None:
-            return None
-
-        kind = record.provider["kind"]
-        provider_id = record.provider["id"]
-        plugin_settings = self._effective_plugin_settings(loaded)
+    ) -> LoadedProvider:
+        kind = provider_def["kind"]
+        actual_provider_id = provider_def["id"]
+        canonical = f"{alias_slug}/{provider_id}"
 
         models = [
-            self._create_model_for_record(record, loaded.plugin, plugin_settings)
+            self._create_model_for_plugin(
+                loaded.plugin,
+                provider_def,
+                actual_provider_id,
+                plugin_settings,
+                canonical,
+            )
             for _ in range(concurrency)
         ]
-        if any(model is None for model in models):
-            return None
-        pool = ModelPool([m for m in models if m is not None])
+        pool = ModelPool(models)
 
         global_blocked = self.settings.get("blocked_voice_settings") or []
         vs_cfg = provider_config.get("voice_settings")
@@ -429,12 +440,14 @@ class PluginHost:
         blocked = DEFAULT_BLOCKED_VOICE_SETTINGS | explicitly_denied
         raw_allow = vs_cfg.get("allow")
         allowed = frozenset(str(k) for k in raw_allow) if isinstance(raw_allow, list) else None
+        raw_options = vs_cfg.get("options")
+        option_filters = raw_options if isinstance(raw_options, dict) else None
 
-        # Opt-in file exposure: global file_settings[plugin or canonical_id] merged with provider voice_settings.files
+        # Opt-in file exposure: global file_settings[alias_slug | guid | canonical_id] merged with voice_settings.files
         merged_files_cfg: dict[str, Any] = {}
         global_file_cfg = self.settings.get("file_settings")
         if isinstance(global_file_cfg, dict):
-            for lookup_key in (record.plugin_slug, record.plugin_guid, record.canonical_id):
+            for lookup_key in (loaded.slug, alias_slug, loaded.manifest.guid, canonical):
                 entry_cfg = global_file_cfg.get(lookup_key)
                 if isinstance(entry_cfg, dict):
                     merged_files_cfg.update(entry_cfg)
@@ -443,23 +456,25 @@ class PluginHost:
             merged_files_cfg.update(provider_files_cfg)
         exposed_files = parse_exposed_file_policies(merged_files_cfg)
 
-        raw_grids = list(record.provider.get("voice_settings_config") or [])
+        raw_grids = list(provider_def.get("voice_settings_config") or [])
         filtered_grids = filter_voice_settings_config(
             raw_grids,
             blocked_keys=blocked,
             explicitly_denied=explicitly_denied,
             allowed_keys=allowed,
             exposed_files=exposed_files,
+            option_filters=option_filters,
         )
 
+        label = str(provider_config.get("label") or provider_def.get("label") or provider_id)
         return LoadedProvider(
-            plugin_slug=record.plugin_slug,
-            plugin_guid=record.plugin_guid,
-            plugin_name=record.plugin_name,
+            plugin_slug=alias_slug,
+            plugin_guid=loaded.manifest.guid,
+            plugin_name=loaded.manifest.name,
             provider_id=provider_id,
             kind=kind,
-            label=record.provider.get("label") or provider_id,
-            provider=record.provider,
+            label=label,
+            provider=provider_def,
             pool=pool,
             plugin_settings=plugin_settings,
             provider_config=dict(provider_config),
@@ -471,19 +486,20 @@ class PluginHost:
             exposed_file_policies=exposed_files,
         )
 
-    def _create_model_for_record(
+    def _create_model_for_plugin(
         self,
-        record: ProviderRecord,
         plugin: PluginBase,
+        provider_def: ModelProviderDefinition,
+        provider_id: str,
         plugin_settings: dict[str, Any],
+        canonical_label: str,
     ) -> STTModel | TTSModel | EmbeddingModel:
-        kind = record.provider["kind"]
-        provider_id = record.provider["id"]
+        kind = provider_def["kind"]
         grids: list[SettingsGrid] = []
         if plugin.settings_config is not None:
             grids.extend(plugin.settings_config.get("grids", []))
-        grids.extend(record.provider.get("settings_config", []))
-        grids.extend(record.provider.get("voice_settings_config", []))
+        grids.extend(provider_def.get("settings_config", []))
+        grids.extend(provider_def.get("voice_settings_config", []))
         has_file_fields = any(
             field.get("type") == "file"
             for grid in grids
@@ -499,53 +515,103 @@ class PluginHost:
         expected_type = expected_types[kind]
         if not isinstance(model, expected_type):
             raise TypeError(
-                f"Provider {record.canonical_id} returned {type(model).__name__}, expected {expected_type.__name__}"
+                f"Provider {canonical_label} returned {type(model).__name__}, expected {expected_type.__name__}"
             )
-        log("info", f"Created {kind} model {record.canonical_id}")
+        log("info", f"Created {kind} model {canonical_label}")
         return model
 
     def _load_configured_providers(self) -> None:
         self.loaded_providers = {}
 
-        # 1. Multi-plugin configuration: settings["plugins"][slug]["providers"][provider_id]
+        # 1. Multi-plugin / multi-instance configuration: settings["plugins"][alias_slug]
+        #    Multiple entries may share the same plugin `guid` with different `settings`
+        #    (e.g. `phonon-tts` with Apache-2.0 English weights and `phonon-tts-non-commercial`
+        #    with CC BY-NC multilingual weights).
         plugins_cfg = self.settings.get("plugins")
         if isinstance(plugins_cfg, dict) and plugins_cfg:
-            for loaded in self.plugins:
-                _, plugin_cfg = self._configured_plugin_entry(loaded.manifest, loaded.folder)
-                if not plugin_cfg:
-                    continue
+            for raw_slug, raw_plugin_cfg in plugins_cfg.items():
+                plugin_cfg = raw_plugin_cfg if isinstance(raw_plugin_cfg, dict) else {}
                 if plugin_cfg.get("enabled", True) is False:
                     continue
-                providers_cfg = plugin_cfg.get("providers")
-                if not isinstance(providers_cfg, dict):
+                alias_slug = slugify_plugin_name(str(raw_slug))
+                loaded = self._find_loaded_plugin_for_config(str(raw_slug), plugin_cfg)
+                if loaded is None:
+                    log("warning", f"Configured plugin '{raw_slug}' (guid={plugin_cfg.get('guid')}) not found")
                     continue
-                for prov_id, raw_prov_cfg in providers_cfg.items():
-                    prov_cfg = raw_prov_cfg if isinstance(raw_prov_cfg, dict) else {}
-                    if prov_cfg.get("enabled", True) is False:
-                        continue
-                    record = next(
-                        (
-                            r
-                            for r in self.providers
-                            if r.plugin_slug == loaded.slug
-                            and r.provider["id"] == prov_id
-                            and r.provider["kind"] in SUPPORTED_KINDS
-                        ),
-                        None,
+
+                supported_defs = [
+                    p for p in (loaded.plugin.model_providers or []) if p.get("kind") in SUPPORTED_KINDS
+                ]
+                alias_settings = self._effective_plugin_settings(
+                    loaded,
+                    plugin_cfg.get("settings") if isinstance(plugin_cfg.get("settings"), dict) else None,
+                )
+
+                providers_cfg = plugin_cfg.get("providers")
+                if isinstance(providers_cfg, dict) and providers_cfg:
+                    for prov_key, raw_prov_cfg in providers_cfg.items():
+                        prov_cfg = raw_prov_cfg if isinstance(raw_prov_cfg, dict) else {}
+                        if prov_cfg.get("enabled", True) is False:
+                            continue
+                        target_id = str(prov_cfg.get("provider_id") or prov_key)
+                        provider_def = next((p for p in supported_defs if p["id"] == target_id), None)
+                        if provider_def is None:
+                            log("warning", f"Configured provider {alias_slug}/{prov_key} (id={target_id}) not found")
+                            continue
+                        merged_prov_cfg = {
+                            **{
+                                k: v
+                                for k, v in plugin_cfg.items()
+                                if k in ("voice", "response_format", "voice_settings", "label")
+                            },
+                            **prov_cfg,
+                        }
+                        prov_settings = alias_settings
+                        if isinstance(prov_cfg.get("settings"), dict):
+                            prov_settings = self._migrate_plugin_settings_dict(
+                                loaded.plugin,
+                                {**alias_settings, **prov_cfg["settings"]},
+                            )
+                        concurrency = self._validate_concurrency(
+                            prov_cfg.get("concurrency", plugin_cfg.get("concurrency", 1)),
+                            f"plugins.{alias_slug}.providers.{prov_key}.concurrency",
+                        )
+                        built = self._build_loaded_provider(
+                            loaded=loaded,
+                            alias_slug=alias_slug,
+                            provider_def=provider_def,
+                            provider_id=str(prov_key),
+                            concurrency=concurrency,
+                            plugin_settings=prov_settings,
+                            provider_config=merged_prov_cfg,
+                        )
+                        self.loaded_providers[(built.plugin_slug, built.provider_id)] = built
+                else:
+                    # Shorthand: no nested `providers:` map — instantiate all supported providers
+                    # (or an explicitly named `provider_id`/`provider`) using this alias's config.
+                    explicit_pid = str(plugin_cfg.get("provider_id") or plugin_cfg.get("provider") or "").strip()
+                    targets = (
+                        [p for p in supported_defs if p["id"] == explicit_pid]
+                        if explicit_pid
+                        else supported_defs
                     )
-                    if record is None:
-                        log("warning", f"Configured provider {loaded.slug}/{prov_id} not found in loaded plugin")
+                    if not targets:
+                        log("warning", f"No supported providers found for configured plugin '{alias_slug}'")
                         continue
                     concurrency = self._validate_concurrency(
-                        prov_cfg.get("concurrency", 1),
-                        f"plugins.{loaded.slug}.providers.{prov_id}.concurrency",
+                        plugin_cfg.get("concurrency", 1),
+                        f"plugins.{alias_slug}.concurrency",
                     )
-                    built = self._build_loaded_provider(
-                        record,
-                        concurrency=concurrency,
-                        provider_config=prov_cfg,
-                    )
-                    if built is not None:
+                    for provider_def in targets:
+                        built = self._build_loaded_provider(
+                            loaded=loaded,
+                            alias_slug=alias_slug,
+                            provider_def=provider_def,
+                            provider_id=provider_def["id"],
+                            concurrency=concurrency,
+                            plugin_settings=alias_settings,
+                            provider_config=plugin_cfg,
+                        )
                         self.loaded_providers[(built.plugin_slug, built.provider_id)] = built
 
         # 2. Legacy single-provider configuration: settings["stt"|"tts"|"embedding"]
@@ -563,14 +629,28 @@ class PluginHost:
             key = (record.plugin_slug, record.provider["id"])
             if key in self.loaded_providers:
                 continue
+            loaded = next((item for item in self.plugins if item.manifest.guid == record.plugin_guid), None)
+            if loaded is None:
+                continue
             concurrency = self._validate_concurrency(kind_cfg.get("concurrency", 1), f"{kind}.concurrency")
             built = self._build_loaded_provider(
-                record,
+                loaded=loaded,
+                alias_slug=record.plugin_slug,
+                provider_def=record.provider,
+                provider_id=record.provider["id"],
                 concurrency=concurrency,
+                plugin_settings=self._effective_plugin_settings(loaded),
                 provider_config=kind_cfg,
             )
-            if built is not None:
-                self.loaded_providers[key] = built
+            self.loaded_providers[key] = built
+
+    def _mark_short_endpoints(self) -> None:
+        counts: dict[tuple[str, str], int] = {}
+        for prov in self.loaded_providers.values():
+            key = (prov.kind, prov.plugin_slug)
+            counts[key] = counts.get(key, 0) + 1
+        for prov in self.loaded_providers.values():
+            prov.use_short_endpoint = counts.get((prov.kind, prov.plugin_slug), 0) == 1
 
     def _find_registered_record(self, kind: str, provider_ref: str) -> ProviderRecord | None:
         if "/" in provider_ref:
@@ -610,7 +690,7 @@ class PluginHost:
             setattr(self, f"{kind}_model", chosen.primary_model if chosen is not None else None)
 
     def get_provider(self, kind: str, plugin_ref: str, model_id: str) -> LoadedProvider | None:
-        """Exact lookup for custom URL endpoints `/api/v1/{kind}/{plugin}/{model}`."""
+        """Exact lookup for two-segment custom URLs `/api/v1/{kind}/{plugin}/{model}`."""
         direct = self.loaded_providers.get((plugin_ref, model_id))
         if direct is not None and direct.kind == kind:
             return direct
@@ -619,8 +699,25 @@ class PluginHost:
                 return provider
         return None
 
+    def get_provider_by_plugin(self, kind: str, plugin_ref: str) -> LoadedProvider:
+        """Lookup for single-segment custom URLs `/api/v1/{kind}/{plugin}`."""
+        matches = [
+            p
+            for p in self.loaded_providers.values()
+            if p.kind == kind and (p.plugin_slug == plugin_ref or p.plugin_guid == plugin_ref)
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            choices = ", ".join(sorted(p.canonical_id for p in matches))
+            raise ProviderResolutionError(
+                409,
+                f"Plugin '{plugin_ref}' exposes multiple {kind.upper()} models; specify '<plugin>/<model>': {choices}",
+            )
+        raise ProviderResolutionError(404, f"{kind.upper()} provider not loaded: {plugin_ref}")
+
     def resolve_provider(self, kind: str, model_ref: str | None = None) -> LoadedProvider:
-        """Resolve a provider for OpenAI-compatible requests (`plugin/model`, bare `model`, or default)."""
+        """Resolve a provider for OpenAI-compatible requests (`plugin/model`, `plugin`, bare `model`, or default)."""
         ref = (model_ref or "").strip()
         if not ref:
             default_provider = self.default_providers.get(kind)
@@ -635,6 +732,19 @@ class PluginHost:
                 raise ProviderResolutionError(404, f"{kind.upper()} model not loaded: {ref}")
             return provider
 
+        # 1. Exact plugin alias match when that alias has one provider of this kind
+        #    (e.g. "phonon-tts" vs "phonon-tts-non-commercial").
+        slug_matches = [p for p in self.loaded_providers.values() if p.kind == kind and p.plugin_slug == ref]
+        if len(slug_matches) == 1:
+            return slug_matches[0]
+        if len(slug_matches) > 1:
+            choices = ", ".join(sorted(p.canonical_id for p in slug_matches))
+            raise ProviderResolutionError(
+                409,
+                f"Ambiguous {kind.upper()} plugin '{ref}'. Specify '<plugin>/<model>': {choices}",
+            )
+
+        # 2. Fallback: unambiguous bare provider_id match for legacy OpenAI clients.
         matches = [p for p in self.loaded_providers.values() if p.kind == kind and p.provider_id == ref]
         if len(matches) == 1:
             return matches[0]
@@ -644,11 +754,6 @@ class PluginHost:
                 409,
                 f"Ambiguous {kind.upper()} model '{ref}'. Specify '<plugin>/<model>': {choices}",
             )
-
-        # Fallback: match by plugin slug if that plugin exposes exactly one provider of this kind.
-        slug_matches = [p for p in self.loaded_providers.values() if p.kind == kind and p.plugin_slug == ref]
-        if len(slug_matches) == 1:
-            return slug_matches[0]
 
         if not any(p.kind == kind for p in self.loaded_providers.values()):
             raise ProviderResolutionError(503, f"{kind.upper()} model is not available")
@@ -664,7 +769,13 @@ class PluginHost:
         loaded = next((item for item in self.plugins if item.manifest.guid == record.plugin_guid), None)
         if loaded is None:
             return None
-        return self._create_model_for_record(record, loaded.plugin, self._effective_plugin_settings(loaded))
+        return self._create_model_for_plugin(
+            loaded.plugin,
+            record.provider,
+            record.provider["id"],
+            self._effective_plugin_settings(loaded),
+            record.canonical_id,
+        )
 
     def create_model_pool(self, provider_id: str, expected_kind: str) -> ModelPool | None:
         if not provider_id:

@@ -218,6 +218,7 @@ def _filter_elements(
     explicitly_denied: frozenset[str],
     allowed_keys: frozenset[str] | None,
     exposed_files: dict[str, ExposedFilePolicy],
+    option_filters: dict[str, frozenset[Any]] | None = None,
 ) -> list[SettingsElement]:
     filtered: list[SettingsElement] = []
     for element in elements:
@@ -234,6 +235,7 @@ def _filter_elements(
                 explicitly_denied=explicitly_denied,
                 allowed_keys=allowed_keys,
                 exposed_files=exposed_files,
+                option_filters=option_filters,
             )
             if nested:
                 copied = deepcopy(element)
@@ -258,7 +260,15 @@ def _filter_elements(
             continue
         if elem_type not in _NON_INPUT_FIELD_TYPES and allowed_keys is not None and key not in allowed_keys:
             continue
-        filtered.append(deepcopy(element))
+        copied = deepcopy(element)
+        if elem_type == "select" and option_filters and key in option_filters:
+            allowed_vals = option_filters[key]
+            opts = list(copied.get("select_options") or [])  # type: ignore[arg-type]
+            filtered_opts = [opt for opt in opts if opt.get("value") in allowed_vals]
+            copied["select_options"] = filtered_opts  # type: ignore[typeddict-unknown-key]
+            if filtered_opts and copied.get("default_value") not in allowed_vals:
+                copied["default_value"] = filtered_opts[0].get("value")  # type: ignore[typeddict-unknown-key]
+        filtered.append(copied)
     return filtered
 
 
@@ -269,6 +279,7 @@ def filter_voice_settings_config(
     explicitly_denied: Iterable[str] = (),
     allowed_keys: Iterable[str] | None = None,
     exposed_files: dict[str, ExposedFilePolicy] | None = None,
+    option_filters: dict[str, Iterable[Any]] | None = None,
 ) -> list[SettingsGrid]:
     """Return a sanitized copy of a provider's voice_settings_config for remote exposure."""
     if not grids:
@@ -277,6 +288,11 @@ def filter_voice_settings_config(
     denied = frozenset(str(k) for k in explicitly_denied)
     allowed = frozenset(str(k) for k in allowed_keys) if allowed_keys is not None else None
     file_policies = dict(exposed_files or {})
+    normalized_opt_filters = (
+        {str(k): frozenset(v) for k, v in option_filters.items() if isinstance(v, (list, tuple, set, frozenset))}
+        if isinstance(option_filters, dict)
+        else None
+    )
     result: list[SettingsGrid] = []
     for grid in grids:
         fields = _filter_elements(
@@ -285,6 +301,7 @@ def filter_voice_settings_config(
             explicitly_denied=denied,
             allowed_keys=allowed,
             exposed_files=file_policies,
+            option_filters=normalized_opt_filters,
         )
         if not fields:
             continue

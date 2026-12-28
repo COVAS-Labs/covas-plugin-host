@@ -181,7 +181,7 @@ class RequestInstrumentationMiddleware:
                 )
 
 
-app = FastAPI(title="COVAS Plugin Host", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="COVAS Plugin Host", version="0.4.1", lifespan=lifespan)
 app.add_middleware(RequestInstrumentationMiddleware)
 
 
@@ -218,11 +218,18 @@ def _resolve_target(
     loaded_map = getattr(current, "loaded_providers", None)
     if isinstance(loaded_map, dict) and hasattr(current, "get_provider") and hasattr(current, "resolve_provider"):
         if plugin_ref is not None:
-            if not model_ref:
-                raise HTTPException(status_code=404, detail=f"{kind.upper()} model not specified")
-            provider = current.get_provider(kind, plugin_ref, model_ref)
-            if provider is None:
-                raise HTTPException(status_code=404, detail=f"{kind.upper()} provider not loaded: {plugin_ref}/{model_ref}")
+            if model_ref:
+                provider = current.get_provider(kind, plugin_ref, model_ref)
+                if provider is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"{kind.upper()} provider not loaded: {plugin_ref}/{model_ref}",
+                    )
+                return provider, provider.pool, provider.primary_model, provider.canonical_id
+            try:
+                provider = current.get_provider_by_plugin(kind, plugin_ref)
+            except ProviderResolutionError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
             return provider, provider.pool, provider.primary_model, provider.canonical_id
         try:
             provider = current.resolve_provider(kind, model_ref)
@@ -601,6 +608,21 @@ def get_catalog(auth: Any = Depends(verify_request)) -> dict[str, Any]:
     return {"defaults": {}, "providers": []}
 
 
+@app.get("/api/v1/{kind}/{plugin}/schema")
+def get_plugin_schema(
+    kind: str,
+    plugin: str,
+    auth: Any = Depends(verify_request),
+) -> dict[str, Any]:
+    if kind not in SUPPORTED_KINDS:
+        raise HTTPException(status_code=404, detail=f"Unknown modality: {kind}")
+    current = _host()
+    provider, _, _, _ = _resolve_target(current, kind, plugin_ref=plugin)
+    if provider is None:
+        raise HTTPException(status_code=404, detail=f"{kind.upper()} provider schema unavailable: {plugin}")
+    return provider.catalog_entry()
+
+
 @app.get("/api/v1/{kind}/{plugin}/{model}/schema")
 def get_provider_schema(
     kind: str,
@@ -700,6 +722,31 @@ async def _parse_custom_speech_request(
     return speech_request, {}
 
 
+@app.post("/api/v1/tts/{plugin}")
+async def custom_create_speech_by_plugin(
+    plugin: str,
+    request: Request,
+    auth: Any = Depends(verify_request),
+) -> StreamingResponse:
+    current = _host()
+    provider, pool, fallback_model, canonical_id = _resolve_target(current, "tts", plugin_ref=plugin)
+    speech_request, uploaded_files = await _parse_custom_speech_request(request, provider)
+    return await _execute_tts(
+        request,
+        current,
+        provider=provider,
+        pool=pool,
+        fallback_model=fallback_model,
+        provider_id_header=canonical_id,
+        text=speech_request.text,
+        request_voice_settings=speech_request.voice_settings,
+        explicit_voice=None,
+        response_format=speech_request.response_format,
+        speed=speech_request.speed,
+        uploaded_files=uploaded_files or None,
+    )
+
+
 @app.post("/api/v1/tts/{plugin}/{model}")
 async def custom_create_speech(
     plugin: str,
@@ -728,19 +775,18 @@ async def custom_create_speech(
     )
 
 
-@app.post("/api/v1/stt/{plugin}/{model}")
-async def custom_create_transcription(
+async def _execute_custom_stt(
+    *,
     plugin: str,
-    model: str,
+    model: str | None,
     request: Request,
-    file: UploadFile = File(...),
-    language: str | None = Form(default=None),
-    prompt: str | None = Form(default=None),
-    stt_settings: str | None = Form(default=None, alias="settings"),
-    auth: Any = Depends(verify_request),
+    file: UploadFile,
+    language: str | None,
+    prompt: str | None,
+    stt_settings: str | None,
 ) -> Response:
     current = _host()
-    provider, pool, fallback_model, canonical_id = _resolve_target(
+    _, pool, fallback_model, canonical_id = _resolve_target(
         current, "stt", plugin_ref=plugin, model_ref=model
     )
 
@@ -780,7 +826,7 @@ async def custom_create_transcription(
 
     payload: dict[str, Any] = {
         "text": text,
-        "provider": canonical_id or f"{plugin}/{model}",
+        "provider": canonical_id or (f"{plugin}/{model}" if model else plugin),
     }
     headers: dict[str, str] = {}
     if canonical_id:
@@ -791,16 +837,58 @@ async def custom_create_transcription(
     return JSONResponse(payload, headers=headers)
 
 
-@app.post("/api/v1/embeddings/{plugin}/{model}")
-async def custom_create_embeddings(
+@app.post("/api/v1/stt/{plugin}")
+async def custom_create_transcription_by_plugin(
+    plugin: str,
+    request: Request,
+    file: UploadFile = File(...),
+    language: str | None = Form(default=None),
+    prompt: str | None = Form(default=None),
+    stt_settings: str | None = Form(default=None, alias="settings"),
+    auth: Any = Depends(verify_request),
+) -> Response:
+    return await _execute_custom_stt(
+        plugin=plugin,
+        model=None,
+        request=request,
+        file=file,
+        language=language,
+        prompt=prompt,
+        stt_settings=stt_settings,
+    )
+
+
+@app.post("/api/v1/stt/{plugin}/{model}")
+async def custom_create_transcription(
     plugin: str,
     model: str,
+    request: Request,
+    file: UploadFile = File(...),
+    language: str | None = Form(default=None),
+    prompt: str | None = Form(default=None),
+    stt_settings: str | None = Form(default=None, alias="settings"),
+    auth: Any = Depends(verify_request),
+) -> Response:
+    return await _execute_custom_stt(
+        plugin=plugin,
+        model=model,
+        request=request,
+        file=file,
+        language=language,
+        prompt=prompt,
+        stt_settings=stt_settings,
+    )
+
+
+async def _execute_custom_embeddings(
+    *,
+    plugin: str,
+    model: str | None,
     http_request: Request,
     request: CustomEmbeddingsRequest,
-    auth: Any = Depends(verify_request),
 ) -> dict[str, Any]:
     current = _host()
-    _, pool, fallback_model, canonical_id = _resolve_target(
+    provider, pool, fallback_model, canonical_id = _resolve_target(
         current, "embedding", plugin_ref=plugin, model_ref=model
     )
     priority, fail_fast = parse_priority_headers(http_request.headers)
@@ -808,7 +896,7 @@ async def custom_create_embeddings(
 
     def _run_embeddings(embedding_model: Any) -> tuple[str | None, list[list[float]]]:
         vectors: list[list[float]] = []
-        resolved_model = model
+        resolved_model = model or (provider.provider_id if provider else plugin)
         for input_text in inputs:
             resolved_model, embedding = embedding_model.create_embedding(input_text)
             vectors.append(_finite_embedding(embedding))
@@ -830,11 +918,42 @@ async def custom_create_embeddings(
         release_slot()
 
     return {
-        "provider": canonical_id or f"{plugin}/{model}",
+        "provider": canonical_id or (f"{plugin}/{model}" if model else plugin),
         "model": model_name,
         "dimensions": len(vectors[0]) if vectors else 0,
         "embeddings": vectors,
     }
+
+
+@app.post("/api/v1/embeddings/{plugin}")
+async def custom_create_embeddings_by_plugin(
+    plugin: str,
+    http_request: Request,
+    request: CustomEmbeddingsRequest,
+    auth: Any = Depends(verify_request),
+) -> dict[str, Any]:
+    return await _execute_custom_embeddings(
+        plugin=plugin,
+        model=None,
+        http_request=http_request,
+        request=request,
+    )
+
+
+@app.post("/api/v1/embeddings/{plugin}/{model}")
+async def custom_create_embeddings(
+    plugin: str,
+    model: str,
+    http_request: Request,
+    request: CustomEmbeddingsRequest,
+    auth: Any = Depends(verify_request),
+) -> dict[str, Any]:
+    return await _execute_custom_embeddings(
+        plugin=plugin,
+        model=model,
+        http_request=http_request,
+        request=request,
+    )
 
 
 # ---------------------------------------------------------------------------

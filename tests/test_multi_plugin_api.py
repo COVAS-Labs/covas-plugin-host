@@ -446,6 +446,102 @@ class MultiPluginApiTests(unittest.TestCase):
             )
             self.assertEqual(blocked_oai.status_code, 422)
 
+    def test_multiple_instances_of_same_plugin_guid_and_short_urls(self) -> None:
+        alias_settings = {
+            "max_concurrent_requests": 4,
+            "auth": {"jwt_secret": SECRET, "jwt_algorithms": ["HS256"]},
+            "defaults": {"tts": "phonon-tts"},
+            "plugins": {
+                "phonon-tts-non-commercial": {
+                    "guid": "alpha-guid",
+                    "provider_id": "shared-tts",
+                    "concurrency": 2,
+                    "response_format": "pcm",
+                    "label": "Phonon Multilingual (Non-Commercial)",
+                    "settings": {"model_file": "phonon-40m-multilingual/model.q8.gguf", "language": "en", "voice": "default"},
+                },
+                "phonon-tts": {
+                    "guid": "alpha-guid",
+                    "provider_id": "shared-tts",
+                    "concurrency": 2,
+                    "response_format": "pcm",
+                    "label": "Phonon English (Apache 2.0)",
+                    "settings": {"model_file": "phonon-31m-en/model.q8.gguf", "language": "en", "voice": "default"},
+                    "voice_settings": {"options": {"language": ["en"]}},
+                },
+            },
+        }
+        alias_host = PluginHost(self._tmp.name, alias_settings).load()
+        self.assertEqual(alias_host.failed_plugins, [])
+
+        with patch("app.main.host", alias_host), patch("app.main.settings", alias_settings):
+            app.state.settings = alias_settings
+            client = TestClient(app)
+
+            # Catalog advertises short /api/v1/tts/{plugin} endpoints for both aliases
+            cat = client.get("/api/v1/catalog", headers=self.auth_headers).json()
+            by_plugin = {p["plugin"]: p for p in cat["providers"]}
+            self.assertEqual(set(by_plugin.keys()), {"phonon-tts", "phonon-tts-non-commercial"})
+            self.assertEqual(by_plugin["phonon-tts"]["endpoints"]["invoke"], "/api/v1/tts/phonon-tts")
+            self.assertEqual(
+                by_plugin["phonon-tts-non-commercial"]["endpoints"]["invoke"],
+                "/api/v1/tts/phonon-tts-non-commercial",
+            )
+
+            # Short schema endpoint reflects language option filtering on the English alias
+            en_schema = client.get("/api/v1/tts/phonon-tts/schema", headers=self.auth_headers).json()
+            en_langs = [
+                opt["value"]
+                for g in en_schema["voice_settings_config"]
+                for f in g["fields"]
+                if f["key"] == "language"
+                for opt in f["select_options"]
+            ]
+            self.assertEqual(en_langs, ["en"])
+
+            # Both instances received distinct model_file init settings
+            en_model = alias_host.get_provider_by_plugin("tts", "phonon-tts").primary_model
+            nc_model = alias_host.get_provider_by_plugin("tts", "phonon-tts-non-commercial").primary_model
+            self.assertEqual(en_model.init_settings["model_file"], "phonon-31m-en/model.q8.gguf")
+            self.assertEqual(nc_model.init_settings["model_file"], "phonon-40m-multilingual/model.q8.gguf")
+
+            # Short custom URLs dispatch to the respective alias
+            r_nc = client.post(
+                "/api/v1/tts/phonon-tts-non-commercial",
+                headers=self.auth_headers,
+                json={"text": "Hallo Kommandant", "voice_settings": {"language": "de", "voice": "Zoey"}},
+            )
+            self.assertEqual(r_nc.status_code, 200)
+            self.assertEqual(nc_model.last_call[1], "Hallo Kommandant")
+            self.assertEqual(nc_model.last_call[2]["language"], "de")
+
+            # English alias rejects "de" because voice_settings.options restricted language to ["en"]
+            r_en_de = client.post(
+                "/api/v1/tts/phonon-tts",
+                headers=self.auth_headers,
+                json={"text": "Hallo", "voice_settings": {"language": "de"}},
+            )
+            self.assertEqual(r_en_de.status_code, 422)
+
+            r_en = client.post(
+                "/api/v1/tts/phonon-tts",
+                headers=self.auth_headers,
+                json={"text": "Hello Commander", "voice_settings": {"language": "en", "voice": "Zoey"}},
+            )
+            self.assertEqual(r_en.status_code, 200)
+            self.assertEqual(en_model.last_call[1], "Hello Commander")
+
+            # OpenAI fallback disambiguates by exact plugin alias name as well as plugin/model
+            r_oai = client.post(
+                "/v1/audio/speech",
+                headers=self.auth_headers,
+                json={"model": "phonon-tts-non-commercial", "input": "Via OpenAI alias", "voice": "Zoey"},
+            )
+            self.assertEqual(r_oai.status_code, 200)
+            nc_pool = alias_host.get_provider_by_plugin("tts", "phonon-tts-non-commercial").pool
+            seen_texts = {m.last_call[1] for m in nc_pool.models if m.last_call}
+            self.assertIn("Via OpenAI alias", seen_texts)
+
 
 if __name__ == "__main__":
     unittest.main()
