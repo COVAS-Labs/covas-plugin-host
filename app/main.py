@@ -181,7 +181,7 @@ class RequestInstrumentationMiddleware:
                 )
 
 
-app = FastAPI(title="COVAS Plugin Host", version="0.4.2", lifespan=lifespan)
+app = FastAPI(title="COVAS Plugin Host", version="0.4.3", lifespan=lifespan)
 app.add_middleware(RequestInstrumentationMiddleware)
 
 
@@ -205,6 +205,20 @@ def _audio_duration_sec(audio: Any) -> float | None:
         if denom > 0:
             return round(len(frame_data) / denom, 3)
     return None
+
+
+def _enforce_max_stt_audio_duration(duration_sec: float | None) -> None:
+    max_stt_audio_sec = settings.get("max_stt_audio_sec", 60.0)
+    if (
+        max_stt_audio_sec
+        and max_stt_audio_sec > 0
+        and duration_sec is not None
+        and duration_sec > max_stt_audio_sec
+    ):
+        raise HTTPException(
+            status_code=413,
+            detail=f"Audio duration ({duration_sec:.1f}s) exceeds maximum allowed ({max_stt_audio_sec:.1f}s)",
+        )
 
 
 def _resolve_target(
@@ -720,6 +734,7 @@ def health() -> dict[str, Any]:
         "tts_ready": current.tts_model is not None,
         "embedding_ready": current.embedding_model is not None,
         "max_concurrent_requests": limiter.limit if limiter is not None else None,
+        "max_stt_audio_sec": settings.get("max_stt_audio_sec"),
         "active_requests": limiter.active if limiter is not None else 0,
         "waiting_requests": limiter.waiting if limiter is not None else 0,
         "model_concurrency": {
@@ -941,6 +956,7 @@ async def _execute_custom_stt(
     try:
         audio = decode_upload_to_audio_data(data, file.filename)
         duration_sec = _audio_duration_sec(audio)
+        _enforce_max_stt_audio_duration(duration_sec)
         stt_model, release_slot = await _acquire_inference_slot_async(
             request,
             current,
@@ -1118,6 +1134,7 @@ async def create_transcription(
     try:
         audio = decode_upload_to_audio_data(data, file.filename)
         duration_sec = _audio_duration_sec(audio)
+        _enforce_max_stt_audio_duration(duration_sec)
         stt_model, release_slot = await _acquire_inference_slot_async(
             request,
             current,
