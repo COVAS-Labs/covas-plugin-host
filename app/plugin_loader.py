@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import heapq
 import importlib
 import json
@@ -110,9 +111,10 @@ class LoadedProvider:
         return self.pool.models[0]
 
     def catalog_entry(self) -> dict[str, Any]:
-        short_invoke = f"/api/v1/{self.kind}/{self.plugin_slug}"
+        invoke_segment = "embeddings" if self.kind == "embedding" else self.kind
+        short_invoke = f"/api/v1/{invoke_segment}/{self.plugin_slug}"
         short_schema = f"/api/v1/{self.kind}/{self.plugin_slug}/schema"
-        qualified_invoke = f"/api/v1/{self.kind}/{self.plugin_slug}/{self.provider_id}"
+        qualified_invoke = f"/api/v1/{invoke_segment}/{self.plugin_slug}/{self.provider_id}"
         qualified_schema = f"/api/v1/{self.kind}/{self.plugin_slug}/{self.provider_id}/schema"
         endpoints: dict[str, str] = {
             "invoke": short_invoke if self.use_short_endpoint else qualified_invoke,
@@ -152,6 +154,8 @@ class _ModelWaiter:
     rank: int
     seq: int
     event: threading.Event = field(compare=False, default_factory=threading.Event)
+    loop: asyncio.AbstractEventLoop | None = field(compare=False, default=None)
+    future: asyncio.Future[Any] | None = field(compare=False, default=None)
     cancelled: bool = field(compare=False, default=False)
     model: STTModel | TTSModel | EmbeddingModel | None = field(compare=False, default=None)
 
@@ -201,12 +205,66 @@ class ModelPool:
             waiter.cancelled = True
         raise queue.Empty
 
+    async def acquire_async(
+        self,
+        timeout: float | None = None,
+        *,
+        priority: Priority = "realtime",
+        fail_fast: bool = False,
+    ) -> STTModel | TTSModel | EmbeddingModel:
+        rank = PRIORITY_RANK.get(priority, 0)
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            while self._waiters and self._waiters[0].cancelled:
+                heapq.heappop(self._waiters)
+            if self._available and not self._waiters:
+                return self._available.popleft()
+            if fail_fast:
+                raise OverloadedError(f"Model pool exhausted ({self.size}/{self.size} in use)")
+            self._seq += 1
+            future: asyncio.Future[Any] = loop.create_future()
+            waiter = _ModelWaiter(rank=rank, seq=self._seq, loop=loop, future=future)
+            heapq.heappush(self._waiters, waiter)
+
+        try:
+            if timeout is not None:
+                return await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
+            return await future
+        except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
+            granted_model: STTModel | TTSModel | EmbeddingModel | None = None
+            with self._lock:
+                if waiter.model is not None:
+                    granted_model = waiter.model
+                else:
+                    waiter.cancelled = True
+            if granted_model is not None:
+                self.release(granted_model)
+            if isinstance(exc, asyncio.TimeoutError):
+                raise queue.Empty from exc
+            raise
+
     def release(self, model: STTModel | TTSModel | EmbeddingModel) -> None:
         with self._lock:
             while self._waiters:
                 waiter = heapq.heappop(self._waiters)
                 if waiter.cancelled:
                     continue
+                if waiter.future is not None and waiter.loop is not None:
+                    def _resolve(
+                        fut: asyncio.Future[Any] = waiter.future,
+                        val: STTModel | TTSModel | EmbeddingModel = model,
+                    ) -> None:
+                        if not fut.done():
+                            fut.set_result(val)
+
+                    try:
+                        waiter.model = model
+                        waiter.loop.call_soon_threadsafe(_resolve)
+                        return
+                    except RuntimeError:
+                        waiter.model = None
+                        waiter.cancelled = True
+                        continue
                 waiter.model = model
                 waiter.event.set()
                 return

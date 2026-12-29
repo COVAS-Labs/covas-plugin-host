@@ -322,6 +322,161 @@ class PriorityConcurrencyTests(unittest.TestCase):
             t.join(timeout=3.0)
             self.assertEqual(fake_host.request_limiter.active, 0)
 
+    def test_async_limiter_and_pool_cancel_without_slot_leak(self) -> None:
+        import asyncio
+
+        async def scenario() -> None:
+            limiter = PriorityConcurrencyLimiter(1)
+            await limiter.acquire_async(priority="realtime")
+            self.assertEqual(limiter.active, 1)
+
+            cancelled_task = asyncio.create_task(limiter.acquire_async(priority="realtime"))
+            live_task = asyncio.create_task(limiter.acquire_async(priority="background"))
+            await asyncio.sleep(0.01)
+            self.assertEqual(limiter.waiting, 2)
+
+            cancelled_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await cancelled_task
+            self.assertEqual(limiter.waiting, 1)
+
+            limiter.release()
+            await asyncio.wait_for(live_task, timeout=1.0)
+            self.assertEqual(limiter.active, 1)
+            self.assertEqual(limiter.waiting, 0)
+            limiter.release()
+            self.assertEqual(limiter.active, 0)
+
+            # Same for ModelPool.acquire_async
+            m = SimpleEmbeddingModel()
+            pool = ModelPool([m])
+            first = await pool.acquire_async()
+            self.assertIs(first, m)
+
+            p_cancel = asyncio.create_task(pool.acquire_async(priority="realtime"))
+            p_live = asyncio.create_task(pool.acquire_async(priority="background"))
+            await asyncio.sleep(0.01)
+            p_cancel.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await p_cancel
+
+            pool.release(first)
+            got = await asyncio.wait_for(p_live, timeout=1.0)
+            self.assertIs(got, m)
+            pool.release(got)
+
+        asyncio.run(scenario())
+
+    def test_queued_http_request_cancels_on_client_disconnect_without_running_inference(self) -> None:
+        import asyncio
+
+        call_count = 0
+
+        class CountingEmbeddingModel(EmbeddingModel):
+            def __init__(self):
+                super().__init__("counting-emb")
+
+            def create_embedding(self, input_text: str):
+                nonlocal call_count
+                call_count += 1
+                return self.model_name, [1.0, 2.0]
+
+        entered = threading.Event()
+        release = threading.Event()
+        tts1 = BlockingTTSModel(entered, release)
+        emb = CountingEmbeddingModel()
+        fake_host = ConcurrencyFakeHost(
+            stt_models=[],
+            tts_models=[tts1],
+            embedding_models=[emb],
+            max_concurrent_requests=1,
+        )
+        fake_settings = {
+            "max_concurrent_requests": 1,
+            "tts": {"provider": "blocking-tts", "voice": "default", "response_format": "pcm"},
+            "embedding": {"provider": "counting-emb"},
+        }
+
+        async def run_asgi_disconnect() -> list[dict[str, object]]:
+            body = json.dumps({"model": "counting-emb", "input": "should-never-run"}).encode("utf-8")
+            disconnect_ev = asyncio.Event()
+            sent_body = False
+            sent_messages: list[dict[str, object]] = []
+
+            async def receive() -> dict[str, object]:
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                if disconnect_ev.is_set():
+                    return {"type": "http.disconnect"}
+                await disconnect_ev.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(msg: dict[str, object]) -> None:
+                sent_messages.append(msg)
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/v1/embeddings",
+                "raw_path": b"/v1/embeddings",
+                "query_string": b"",
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"x-priority", b"realtime"),
+                    (b"x-fail-fast", b"false"),
+                ],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8000),
+            }
+
+            req_task = asyncio.create_task(app(scope, receive, send))
+            # Wait until request is visibly queued behind the active TTS slot
+            deadline = time.monotonic() + 2.0
+            assert fake_host.request_limiter is not None
+            while fake_host.request_limiter.waiting < 1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertEqual(fake_host.request_limiter.waiting, 1)
+
+            # Simulate client/Worker timeout disconnecting while queued
+            disconnect_ev.set()
+            await asyncio.wait_for(req_task, timeout=2.0)
+            self.assertEqual(fake_host.request_limiter.waiting, 0)
+            return sent_messages
+
+        with (
+            patch("app.main.host", fake_host),
+            patch("app.main.settings", fake_settings),
+        ):
+            app.state.settings = {}
+            client = TestClient(app)
+
+            def run_blocking_tts() -> None:
+                client.post(
+                    "/v1/audio/speech",
+                    json={"model": "blocking-tts", "input": "hold slot", "voice": "default", "response_format": "pcm"},
+                )
+
+            t1 = threading.Thread(target=run_blocking_tts)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=3.0))
+
+            try:
+                msgs = asyncio.run(run_asgi_disconnect())
+                start_msg = next(m for m in msgs if m.get("type") == "http.response.start")
+                self.assertEqual(start_msg["status"], 499)
+            finally:
+                release.set()
+                t1.join(timeout=3.0)
+
+            assert fake_host.request_limiter is not None
+            self.assertEqual(fake_host.request_limiter.active, 0)
+            self.assertEqual(call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

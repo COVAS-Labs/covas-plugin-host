@@ -181,7 +181,7 @@ class RequestInstrumentationMiddleware:
                 )
 
 
-app = FastAPI(title="COVAS Plugin Host", version="0.4.1", lifespan=lifespan)
+app = FastAPI(title="COVAS Plugin Host", version="0.4.2", lifespan=lifespan)
 app.add_middleware(RequestInstrumentationMiddleware)
 
 
@@ -310,6 +310,140 @@ def _acquire_inference_slot(
             limiter.release()
 
     return model, release
+
+
+async def _wait_for_disconnect(
+    request: Request,
+    stop_event: asyncio.Event,
+    poll_interval_s: float = 0.025,
+) -> bool:
+    """Wait until the client disconnects using Starlette's non-blocking disconnect check.
+
+    Uses a cooperative stop_event rather than Task.cancel() so Starlette's internal
+    anyio.CancelScope inside request.is_disconnected() never swallows cancellation.
+    """
+    while not stop_event.is_set():
+        if await request.is_disconnected():
+            return True
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=poll_interval_s)
+        except asyncio.TimeoutError:
+            pass
+    return False
+
+
+async def _acquire_inference_slot_async(
+    request: Request,
+    current: PluginHost,
+    kind: str,
+    priority: Priority,
+    fail_fast: bool,
+    *,
+    pool: ModelPool | None = None,
+    fallback_model: Any | None = None,
+) -> tuple[Any, Callable[[], None]]:
+    """Acquire host-wide slot and model instance asynchronously, cancelling immediately on client disconnect."""
+    if await request.is_disconnected():
+        raise HTTPException(status_code=499, detail="Client disconnected")
+
+    limiter = getattr(current, "request_limiter", None)
+    if pool is None and fallback_model is None:
+        pools = getattr(current, "model_pools", {})
+        pool = pools.get(kind) if isinstance(pools, dict) else None
+
+    async def _do_acquire() -> tuple[Any, Callable[[], None]]:
+        acquired_limiter = False
+        model: Any = None
+        try:
+            if limiter is not None:
+                if hasattr(limiter, "acquire_async"):
+                    await limiter.acquire_async(priority=priority, fail_fast=fail_fast)
+                else:
+                    await anyio.to_thread.run_sync(
+                        lambda: limiter.acquire(priority=priority, fail_fast=fail_fast)
+                    )
+                acquired_limiter = True
+
+            if pool is None:
+                model = fallback_model if fallback_model is not None else getattr(current, f"{kind}_model", None)
+                if model is None:
+                    raise HTTPException(status_code=503, detail=f"{kind.upper()} model is not available")
+            elif hasattr(pool, "acquire_async"):
+                model = await pool.acquire_async(priority=priority, fail_fast=fail_fast)
+            else:
+                model = await anyio.to_thread.run_sync(
+                    lambda: pool.acquire(priority=priority, fail_fast=fail_fast)
+                )
+        except OverloadedError as exc:
+            if acquired_limiter and limiter is not None:
+                limiter.release()
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+                headers={"Retry-After": "1"},
+            ) from exc
+        except BaseException:
+            if acquired_limiter and limiter is not None:
+                limiter.release()
+            raise
+
+        released = False
+        release_lock = threading.Lock()
+
+        def release() -> None:
+            nonlocal released
+            with release_lock:
+                if released:
+                    return
+                released = True
+            if pool is not None and model is not None:
+                pool.release(model)
+            if acquired_limiter and limiter is not None:
+                limiter.release()
+
+        return model, release
+
+    stop_watching = asyncio.Event()
+    acquire_task = asyncio.create_task(_do_acquire())
+    disconnect_task = asyncio.create_task(_wait_for_disconnect(request, stop_watching))
+    try:
+        done, _ = await asyncio.wait(
+            {acquire_task, disconnect_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if disconnect_task in done and disconnect_task.result() and acquire_task not in done:
+            acquire_task.cancel()
+            try:
+                _, release_fn = await acquire_task
+                release_fn()
+            except (asyncio.CancelledError, HTTPException):
+                pass
+            log("info", "event=queue_cancelled", f"path={request.url.path}", f"kind={kind}")
+            raise HTTPException(status_code=499, detail="Client disconnected while queued")
+
+        stop_watching.set()
+        with contextlib.suppress(Exception):
+            await disconnect_task
+
+        model, release = acquire_task.result()
+        if await request.is_disconnected():
+            release()
+            log("info", "event=queue_cancelled", f"path={request.url.path}", f"kind={kind}")
+            raise HTTPException(status_code=499, detail="Client disconnected while queued")
+        return model, release
+    except BaseException:
+        stop_watching.set()
+        if not disconnect_task.done():
+            with contextlib.suppress(Exception):
+                await disconnect_task
+        if not acquire_task.done():
+            acquire_task.cancel()
+            try:
+                _, release_fn = await acquire_task
+                release_fn()
+            except (asyncio.CancelledError, Exception):
+                pass
+        raise
 
 
 def _transcribe(
@@ -504,15 +638,14 @@ async def _execute_tts(
     )
 
     priority, fail_fast = parse_priority_headers(request.headers)
-    tts_model, release_slot = await anyio.to_thread.run_sync(
-        lambda: _acquire_inference_slot(
-            current,
-            "tts",
-            priority,
-            fail_fast,
-            pool=pool,
-            fallback_model=fallback_model,
-        )
+    tts_model, release_slot = await _acquire_inference_slot_async(
+        request,
+        current,
+        "tts",
+        priority,
+        fail_fast,
+        pool=pool,
+        fallback_model=fallback_model,
     )
     try:
         include_wav_header = resolved_format != "pcm"
@@ -588,6 +721,7 @@ def health() -> dict[str, Any]:
         "embedding_ready": current.embedding_model is not None,
         "max_concurrent_requests": limiter.limit if limiter is not None else None,
         "active_requests": limiter.active if limiter is not None else 0,
+        "waiting_requests": limiter.waiting if limiter is not None else 0,
         "model_concurrency": {
             kind: pool.size if pool is not None else 0
             for kind, pool in getattr(current, "model_pools", {}).items()
@@ -614,12 +748,13 @@ def get_plugin_schema(
     plugin: str,
     auth: Any = Depends(verify_request),
 ) -> dict[str, Any]:
-    if kind not in SUPPORTED_KINDS:
+    normalized_kind = "embedding" if kind == "embeddings" else kind
+    if normalized_kind not in SUPPORTED_KINDS:
         raise HTTPException(status_code=404, detail=f"Unknown modality: {kind}")
     current = _host()
-    provider, _, _, _ = _resolve_target(current, kind, plugin_ref=plugin)
+    provider, _, _, _ = _resolve_target(current, normalized_kind, plugin_ref=plugin)
     if provider is None:
-        raise HTTPException(status_code=404, detail=f"{kind.upper()} provider schema unavailable: {plugin}")
+        raise HTTPException(status_code=404, detail=f"{normalized_kind.upper()} provider schema unavailable: {plugin}")
     return provider.catalog_entry()
 
 
@@ -630,12 +765,13 @@ def get_provider_schema(
     model: str,
     auth: Any = Depends(verify_request),
 ) -> dict[str, Any]:
-    if kind not in SUPPORTED_KINDS:
+    normalized_kind = "embedding" if kind == "embeddings" else kind
+    if normalized_kind not in SUPPORTED_KINDS:
         raise HTTPException(status_code=404, detail=f"Unknown modality: {kind}")
     current = _host()
-    provider, _, _, _ = _resolve_target(current, kind, plugin_ref=plugin, model_ref=model)
+    provider, _, _, _ = _resolve_target(current, normalized_kind, plugin_ref=plugin, model_ref=model)
     if provider is None:
-        raise HTTPException(status_code=404, detail=f"{kind.upper()} provider schema unavailable: {plugin}/{model}")
+        raise HTTPException(status_code=404, detail=f"{normalized_kind.upper()} provider schema unavailable: {plugin}/{model}")
     return provider.catalog_entry()
 
 
@@ -805,15 +941,14 @@ async def _execute_custom_stt(
     try:
         audio = decode_upload_to_audio_data(data, file.filename)
         duration_sec = _audio_duration_sec(audio)
-        stt_model, release_slot = await anyio.to_thread.run_sync(
-            lambda: _acquire_inference_slot(
-                current,
-                "stt",
-                priority,
-                fail_fast,
-                pool=pool,
-                fallback_model=fallback_model,
-            )
+        stt_model, release_slot = await _acquire_inference_slot_async(
+            request,
+            current,
+            "stt",
+            priority,
+            fail_fast,
+            pool=pool,
+            fallback_model=fallback_model,
         )
         try:
             text = await anyio.to_thread.run_sync(_transcribe, audio, language, prompt, stt_model, extra_options)
@@ -902,15 +1037,14 @@ async def _execute_custom_embeddings(
             vectors.append(_finite_embedding(embedding))
         return resolved_model, vectors
 
-    embedding_model, release_slot = await anyio.to_thread.run_sync(
-        lambda: _acquire_inference_slot(
-            current,
-            "embedding",
-            priority,
-            fail_fast,
-            pool=pool,
-            fallback_model=fallback_model,
-        )
+    embedding_model, release_slot = await _acquire_inference_slot_async(
+        http_request,
+        current,
+        "embedding",
+        priority,
+        fail_fast,
+        pool=pool,
+        fallback_model=fallback_model,
     )
     try:
         model_name, vectors = await anyio.to_thread.run_sync(_run_embeddings, embedding_model)
@@ -984,15 +1118,14 @@ async def create_transcription(
     try:
         audio = decode_upload_to_audio_data(data, file.filename)
         duration_sec = _audio_duration_sec(audio)
-        stt_model, release_slot = await anyio.to_thread.run_sync(
-            lambda: _acquire_inference_slot(
-                current,
-                "stt",
-                priority,
-                fail_fast,
-                pool=pool,
-                fallback_model=fallback_model,
-            )
+        stt_model, release_slot = await _acquire_inference_slot_async(
+            request,
+            current,
+            "stt",
+            priority,
+            fail_fast,
+            pool=pool,
+            fallback_model=fallback_model,
         )
         try:
             text = await anyio.to_thread.run_sync(_transcribe, audio, language, prompt, stt_model)
@@ -1062,15 +1195,14 @@ async def create_embeddings(
             )
         return resolved_model, items
 
-    embedding_model, release_slot = await anyio.to_thread.run_sync(
-        lambda: _acquire_inference_slot(
-            current,
-            "embedding",
-            priority,
-            fail_fast,
-            pool=pool,
-            fallback_model=fallback_model,
-        )
+    embedding_model, release_slot = await _acquire_inference_slot_async(
+        http_request,
+        current,
+        "embedding",
+        priority,
+        fail_fast,
+        pool=pool,
+        fallback_model=fallback_model,
     )
     try:
         model_name, data = await anyio.to_thread.run_sync(_run_embeddings, embedding_model)
