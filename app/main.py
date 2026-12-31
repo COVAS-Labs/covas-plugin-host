@@ -11,6 +11,7 @@ import json
 import math
 import threading
 import time
+from pathlib import Path
 from uuid import uuid4
 from collections.abc import Iterator
 
@@ -67,6 +68,8 @@ class CustomEmbeddingsRequest(BaseModel):
     input: str | list[str]
 
 
+DEFAULT_SETTINGS_FILE: Path | None = None
+DEFAULT_PLUGINS_DIR: Path | None = None
 settings: dict[str, Any] = {}
 host: PluginHost | None = None
 
@@ -74,9 +77,17 @@ host: PluginHost | None = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global settings, host
-    settings = load_settings()
-    app.state.settings = settings
-    host = PluginHost(settings["plugins_dir"], settings).load()
+    app.state.startup_error = None
+    try:
+        settings = load_settings(
+            default_settings_file=DEFAULT_SETTINGS_FILE,
+            default_plugins_dir=DEFAULT_PLUGINS_DIR,
+        )
+        app.state.settings = settings
+        host = PluginHost(settings["plugins_dir"], settings).load()
+    except Exception as exc:
+        app.state.startup_error = str(exc)
+        raise
     yield
 
 
@@ -181,7 +192,7 @@ class RequestInstrumentationMiddleware:
                 )
 
 
-app = FastAPI(title="COVAS Plugin Host", version="0.4.3", lifespan=lifespan)
+app = FastAPI(title="COVAS Plugin Host", version="0.5.0", lifespan=lifespan)
 app.add_middleware(RequestInstrumentationMiddleware)
 
 

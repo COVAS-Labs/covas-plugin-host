@@ -82,6 +82,40 @@ uv sync
 docker build -t covas-plugin-host .
 ```
 
+## Optional Desktop UI & Executable Bundle
+
+The Docker image remains headless. For local desktop usage without Docker, you
+can launch the optional desktop UI directly or bundle it with PyInstaller:
+
+```bash
+uv run python CovasPluginHost.py
+```
+
+The desktop UI:
+
+- Starts and manages the local HTTP API server (default `http://127.0.0.1:8000`, configurable with `--host` / `--port` or `COVAS_HOST` / `COVAS_PORT`).
+- Displays the listening API URL with one-click copy.
+- Provides **Open Plugins Folder** and **Open Settings Folder** buttons (defaulting to a platform user data directory and creating `plugins/` and a starter `settings.json` on first run unless overridden by `COVAS_PLUGINS_DIR` / `COVAS_SETTINGS_FILE` or CLI flags).
+- Lists loaded plugins (with active/registered providers and any plugin load errors).
+- Displays the effective applied configuration as read-only JSON.
+- Provides a **Restart** button that cleanly restarts the host process to pick up newly installed plugins or `settings.json` changes.
+
+To build a standalone PyInstaller bundle (`dist/CovasPluginHost/`):
+
+```bash
+# macOS / Linux
+uv run --with pyinstaller bash ./scripts/build.sh
+
+# Windows (PowerShell)
+uv run --with pyinstaller pwsh -File .\scripts\build.ps1
+```
+
+Tagged releases (`v*`) automatically publish prebuilt desktop archives for
+Windows (`windows-x64`), Linux (`linux-x64`, `linux-arm64`), and macOS
+(`macos-arm64`) along with `SHA256SUMS.txt` on GitHub Releases.
+
+You can also run the built executable without opening a window by passing `--headless`.
+
 ## Settings
 
 The host selects no providers by default. Configure the plugin provider IDs and any plugin-specific settings in `settings.json`:

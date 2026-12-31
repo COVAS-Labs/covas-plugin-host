@@ -55,11 +55,25 @@ def _validate_max_stt_audio_sec(value: Any, *, source: str = "max_stt_audio_sec"
     return numeric
 
 
-def load_settings() -> dict[str, Any]:
-    settings = deepcopy(DEFAULT_SETTINGS)
-
+def resolve_settings_file(default_settings_file: str | Path | None = None) -> Path:
     env_settings_file = os.getenv("COVAS_SETTINGS_FILE")
-    settings_file = Path(env_settings_file or "/app/settings.json")
+    if env_settings_file:
+        return Path(env_settings_file)
+    if default_settings_file is not None:
+        return Path(default_settings_file)
+    return Path("/app/settings.json")
+
+
+def load_settings(
+    *,
+    default_settings_file: str | Path | None = None,
+    default_plugins_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    settings = deepcopy(DEFAULT_SETTINGS)
+    if default_plugins_dir is not None:
+        settings["plugins_dir"] = str(default_plugins_dir)
+
+    settings_file = resolve_settings_file(default_settings_file)
     file_settings = _load_json_file(settings_file)
     settings = _deep_merge(settings, file_settings)
 
