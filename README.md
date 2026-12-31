@@ -245,6 +245,17 @@ curl http://localhost:8000/v1/audio/transcriptions \
   -F file=@speech.wav
 ```
 
+Streaming transcription (accepts raw 16 kHz mono signed 16-bit LE PCM via HTTP chunked body or WebSocket; works with both native `StreamingSTTModel` plugins such as TinyASR and classic non-streaming `STTModel` plugins via a buffered compatibility layer, and non-streaming endpoints likewise work with streaming models):
+
+```bash
+# HTTP streaming (chunked PCM16 input -> JSON transcript on EOF)
+curl -X POST "http://localhost:8000/api/v1/stt/your-stt-plugin/stream?sample_rate=16000&channels=1&sample_width=2" \
+  -H "Content-Type: audio/pcm" \
+  --data-binary @speech_16k_mono_s16le.pcm
+```
+
+WebSocket streaming is available on the same paths (`/api/v1/stt/{plugin}/stream`, `/api/v1/stt/{plugin}/{model}/stream`, and `/v1/audio/transcriptions/stream`): send binary PCM16 frames followed by `{"type": "finish"}` (or `{"type": "cancel"}`) to receive `{"type": "result", "text": "..."}`.
+
 Speech synthesis streams WAV audio:
 
 ```bash

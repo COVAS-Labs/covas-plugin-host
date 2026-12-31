@@ -8,7 +8,7 @@ from typing import Any
 from uuid import UUID
 
 import jwt
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, WebSocket, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 
@@ -78,23 +78,22 @@ def _validate_claims(payload: dict[str, Any], token: str) -> AuthContext:
     )
 
 
-def verify_request(
-    request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(AUTH_SCHEME),
+def _verify_token_for_settings(
+    settings: Any,
+    token: str | None,
 ) -> AuthContext | None:
-    settings = getattr(request.app.state, "settings", {})
     auth_settings = settings.get("auth", {}) if isinstance(settings, dict) else {}
     secret = auth_settings.get("jwt_secret") or ""
     if not secret:
         return None
 
-    if credentials is None or credentials.scheme.lower() != "bearer":
+    if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
 
     algorithms = auth_settings.get("jwt_algorithms", ["HS256"])
     try:
         payload = jwt.decode(
-            credentials.credentials,
+            token,
             secret,
             algorithms=algorithms,
             options={"require": ["sub", "iat", "rpm"]},
@@ -102,6 +101,32 @@ def verify_request(
     except jwt.InvalidTokenError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid bearer token") from exc
 
-    context = _validate_claims(payload, credentials.credentials)
+    context = _validate_claims(payload, token)
     rate_limiter.check(context.token_id, context.requests_per_minute)
     return context
+
+
+def verify_request(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(AUTH_SCHEME),
+) -> AuthContext | None:
+    settings = getattr(request.app.state, "settings", {})
+    token: str | None = None
+    if credentials is not None and credentials.scheme.lower() == "bearer":
+        token = credentials.credentials
+    return _verify_token_for_settings(settings, token)
+
+
+def verify_websocket_request(websocket: WebSocket) -> AuthContext | None:
+    settings = getattr(websocket.app.state, "settings", {})
+    token: str | None = None
+    auth_header = (websocket.headers.get("authorization") or "").strip()
+    if auth_header:
+        parts = auth_header.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            token = parts[1].strip() or None
+    if token is None:
+        query_token = (websocket.query_params.get("token") or "").strip()
+        if query_token:
+            token = query_token
+    return _verify_token_for_settings(settings, token)

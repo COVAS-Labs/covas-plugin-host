@@ -23,6 +23,12 @@ from .concurrency import (
     Priority,
     PriorityConcurrencyLimiter,
 )
+from .stt_streaming import (
+    STT_STREAM_CHANNELS,
+    STT_STREAM_SAMPLE_RATE,
+    STT_STREAM_SAMPLE_WIDTH,
+    is_streaming_stt_model,
+)
 from .voice_settings import (
     DEFAULT_BLOCKED_VOICE_SETTINGS,
     ExposedFilePolicy,
@@ -123,6 +129,12 @@ class LoadedProvider:
         if self.use_short_endpoint:
             endpoints["invoke_qualified"] = qualified_invoke
             endpoints["schema_qualified"] = qualified_schema
+        if self.kind == "stt":
+            short_stream = f"/api/v1/stt/{self.plugin_slug}/stream"
+            qualified_stream = f"/api/v1/stt/{self.plugin_slug}/{self.provider_id}/stream"
+            endpoints["stream"] = short_stream if self.use_short_endpoint else qualified_stream
+            if self.use_short_endpoint:
+                endpoints["stream_qualified"] = qualified_stream
         entry: dict[str, Any] = {
             "id": self.canonical_id,
             "plugin": self.plugin_slug,
@@ -134,6 +146,16 @@ class LoadedProvider:
             "concurrency": self.pool.size,
             "endpoints": endpoints,
         }
+        if self.kind == "stt":
+            entry["streaming"] = True
+            entry["native_streaming"] = is_streaming_stt_model(self.primary_model)
+            entry["audio"] = {
+                "sample_rate": STT_STREAM_SAMPLE_RATE,
+                "channels": STT_STREAM_CHANNELS,
+                "sample_width": STT_STREAM_SAMPLE_WIDTH,
+                "encoding": "pcm_s16le",
+                "transports": ["http", "websocket"],
+            }
         if self.kind == "tts":
             entry["audio"] = {
                 "sample_rate": 24000,

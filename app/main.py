@@ -16,12 +16,13 @@ from uuid import uuid4
 from collections.abc import Iterator
 
 import anyio
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import MutableHeaders, UploadFile as StarletteUploadFile
+from starlette.requests import ClientDisconnect
 
-from .auth import verify_request
+from .auth import verify_request, verify_websocket_request
 from .audio import adjust_pcm_speed, decode_upload_to_audio_data
 from .concurrency import OverloadedError, Priority, parse_priority_headers
 from .config import load_settings
@@ -31,6 +32,17 @@ from .plugin_loader import (
     PluginHost,
     ProviderResolutionError,
     SUPPORTED_KINDS,
+)
+from .stt_streaming import (
+    PCMStreamNormalizer,
+    STT_STREAM_CHANNELS,
+    STT_STREAM_SAMPLE_RATE,
+    STT_STREAM_SAMPLE_WIDTH,
+    close_stt_stream,
+    is_streaming_stt_model,
+    open_stt_stream,
+    transcribe_audio,
+    validate_stt_options,
 )
 from .voice_settings import (
     DEFAULT_BLOCKED_VOICE_SETTINGS,
@@ -192,7 +204,7 @@ class RequestInstrumentationMiddleware:
                 )
 
 
-app = FastAPI(title="COVAS Plugin Host", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="COVAS Plugin Host", version="0.6.0", lifespan=lifespan)
 app.add_middleware(RequestInstrumentationMiddleware)
 
 
@@ -471,6 +483,73 @@ async def _acquire_inference_slot_async(
         raise
 
 
+async def _acquire_slot_direct_async(
+    current: PluginHost,
+    kind: str,
+    priority: Priority,
+    fail_fast: bool,
+    *,
+    pool: ModelPool | None = None,
+    fallback_model: Any | None = None,
+) -> tuple[Any, Callable[[], None]]:
+    """Acquire host-wide slot and model instance asynchronously without reading the HTTP request stream."""
+    limiter = getattr(current, "request_limiter", None)
+    if pool is None and fallback_model is None:
+        pools = getattr(current, "model_pools", {})
+        pool = pools.get(kind) if isinstance(pools, dict) else None
+
+    acquired_limiter = False
+    model: Any = None
+    try:
+        if limiter is not None:
+            if hasattr(limiter, "acquire_async"):
+                await limiter.acquire_async(priority=priority, fail_fast=fail_fast)
+            else:
+                await anyio.to_thread.run_sync(
+                    lambda: limiter.acquire(priority=priority, fail_fast=fail_fast)
+                )
+            acquired_limiter = True
+
+        if pool is None:
+            model = fallback_model if fallback_model is not None else getattr(current, f"{kind}_model", None)
+            if model is None:
+                raise HTTPException(status_code=503, detail=f"{kind.upper()} model is not available")
+        elif hasattr(pool, "acquire_async"):
+            model = await pool.acquire_async(priority=priority, fail_fast=fail_fast)
+        else:
+            model = await anyio.to_thread.run_sync(
+                lambda: pool.acquire(priority=priority, fail_fast=fail_fast)
+            )
+    except OverloadedError as exc:
+        if acquired_limiter and limiter is not None:
+            limiter.release()
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+            headers={"Retry-After": "1"},
+        ) from exc
+    except BaseException:
+        if acquired_limiter and limiter is not None:
+            limiter.release()
+        raise
+
+    released = False
+    release_lock = threading.Lock()
+
+    def release() -> None:
+        nonlocal released
+        with release_lock:
+            if released:
+                return
+            released = True
+        if pool is not None and model is not None:
+            pool.release(model)
+        if acquired_limiter and limiter is not None:
+            limiter.release()
+
+    return model, release
+
+
 def _transcribe(
     audio: Any,
     language: str | None,
@@ -478,34 +557,14 @@ def _transcribe(
     model: Any | None = None,
     extra_options: dict[str, Any] | None = None,
 ) -> str:
-    model = model or _host().stt_model
-    if model is None:
-        raise HTTPException(status_code=503, detail="STT model is not available")
-
-    options: dict[str, Any] = {}
-    if extra_options:
-        for key, value in extra_options.items():
-            if value is not None and (not isinstance(value, str) or value.strip()):
-                options[key] = value
-    for key, value in {"language": language, "prompt": prompt}.items():
-        if value and value.strip():
-            options[key] = value
-
-    if not options:
-        return model.transcribe(audio)
-
-    parameters = inspect.signature(model.transcribe).parameters
-    accepts_extra_keywords = any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
-    unsupported = [key for key in options if key not in parameters and not accepts_extra_keywords]
-    if "prompt" in unsupported and not (extra_options and "prompt" in extra_options):
-        options.pop("prompt")
-        unsupported.remove("prompt")
-    if unsupported:
-        raise HTTPException(
-            status_code=422,
-            detail=f"STT model does not support: {', '.join(unsupported)}",
-        )
-    return model.transcribe(audio, **options)
+    resolved_model = model or _host().stt_model
+    return transcribe_audio(
+        resolved_model,
+        audio,
+        language=language,
+        prompt=prompt,
+        extra_options=extra_options,
+    )
 
 
 def _start_speech_iterator(
@@ -729,6 +788,14 @@ def health() -> dict[str, Any]:
                 "plugin": prov.plugin_slug,
                 "model": prov.provider_id,
                 "concurrency": prov.pool.size,
+                **(
+                    {
+                        "streaming": True,
+                        "native_streaming": is_streaming_stt_model(prov.primary_model),
+                    }
+                    if prov.kind == "stt"
+                    else {}
+                ),
             }
             for prov in loaded_map.values()
         }
@@ -937,6 +1004,408 @@ async def custom_create_speech(
     )
 
 
+def _parse_stt_settings_json(raw_settings: str | None) -> dict[str, Any] | None:
+    if raw_settings is None or not raw_settings.strip():
+        return None
+    try:
+        parsed = json.loads(raw_settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="STT 'settings' parameter must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=422, detail="STT 'settings' parameter must be a JSON object")
+    return parsed
+
+
+def _prevalidate_stt_stream_options(
+    model: Any | None,
+    *,
+    language: str | None,
+    prompt: str | None,
+    extra_options: dict[str, Any] | None,
+) -> None:
+    if model is None:
+        return
+    target = model.create_stream if is_streaming_stt_model(model) else model.transcribe
+    validate_stt_options(
+        target,
+        language=language,
+        prompt=prompt,
+        extra_options=extra_options,
+    )
+
+
+async def _execute_http_stream_stt(
+    *,
+    plugin: str | None,
+    model: str | None,
+    request: Request,
+    sample_rate: int,
+    channels: int,
+    sample_width: int,
+    language: str | None,
+    prompt: str | None,
+    stt_settings: str | None,
+) -> Response:
+    current = _host()
+    provider, pool, fallback_model, canonical_id = _resolve_target(
+        current, "stt", plugin_ref=plugin, model_ref=model
+    )
+    extra_options = _parse_stt_settings_json(stt_settings)
+    normalizer = PCMStreamNormalizer(
+        sample_rate=sample_rate,
+        channels=channels,
+        sample_width=sample_width,
+    )
+    preview_model = provider.primary_model if provider is not None else fallback_model
+    _prevalidate_stt_stream_options(
+        preview_model,
+        language=language,
+        prompt=prompt,
+        extra_options=extra_options,
+    )
+
+    priority, fail_fast = parse_priority_headers(request.headers)
+
+    eof_sentinel = object()
+    chunk_queue: asyncio.Queue[Any] = asyncio.Queue()
+    abort_event = asyncio.Event()
+    abort_error: BaseException | None = None
+
+    async def _read_request_stream() -> None:
+        nonlocal abort_error
+        try:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                aligned = normalizer.push(chunk)
+                _enforce_max_stt_audio_duration(normalizer.duration_sec)
+                if aligned:
+                    await chunk_queue.put(aligned)
+            await chunk_queue.put(eof_sentinel)
+        except ClientDisconnect:
+            abort_error = HTTPException(status_code=499, detail="Client disconnected")
+            abort_event.set()
+            await chunk_queue.put(abort_error)
+        except BaseException as exc:
+            abort_error = exc
+            abort_event.set()
+            await chunk_queue.put(exc)
+
+    reader_task = asyncio.create_task(_read_request_stream())
+    acquire_task = asyncio.create_task(
+        _acquire_slot_direct_async(
+            current,
+            "stt",
+            priority,
+            fail_fast,
+            pool=pool,
+            fallback_model=fallback_model,
+        )
+    )
+    abort_wait_task = asyncio.create_task(abort_event.wait())
+    stt_model: Any = None
+    release_slot: Callable[[], None] | None = None
+    try:
+        done, _ = await asyncio.wait(
+            {acquire_task, abort_wait_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if abort_wait_task in done and acquire_task not in done:
+            acquire_task.cancel()
+            try:
+                _, late_release = await acquire_task
+                late_release()
+            except (asyncio.CancelledError, Exception):
+                pass
+            if isinstance(abort_error, HTTPException) and abort_error.status_code == 499:
+                log("info", "event=queue_cancelled", f"path={request.url.path}", "kind=stt")
+            if abort_error is not None:
+                raise abort_error
+            raise HTTPException(status_code=499, detail="Client disconnected while queued")
+
+        abort_wait_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await abort_wait_task
+
+        stt_model, release_slot = acquire_task.result()
+
+        loop = asyncio.get_running_loop()
+        stream: Any = None
+        stream_mode = "buffered"
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt-stream") as executor:
+            try:
+                stream, stream_mode = await loop.run_in_executor(
+                    executor,
+                    lambda: open_stt_stream(
+                        stt_model,
+                        language=language,
+                        prompt=prompt,
+                        extra_options=extra_options,
+                    ),
+                )
+                while True:
+                    item = await chunk_queue.get()
+                    if item is eof_sentinel:
+                        break
+                    if isinstance(item, BaseException):
+                        raise item
+                    if item:
+                        await loop.run_in_executor(executor, stream.accept_audio, item)
+
+                text = await loop.run_in_executor(executor, stream.finish)
+            finally:
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(loop.run_in_executor(executor, close_stt_stream, stream))
+                    stream = None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        if not abort_wait_task.done():
+            abort_wait_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await abort_wait_task
+        if not acquire_task.done():
+            acquire_task.cancel()
+            try:
+                _, late_release = await acquire_task
+                late_release()
+            except (asyncio.CancelledError, Exception):
+                pass
+        if not reader_task.done():
+            reader_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader_task
+        if release_slot is not None:
+            release_slot()
+
+    duration_sec = normalizer.duration_sec
+    provider_label = canonical_id or (f"{plugin}/{model}" if plugin and model else plugin or model or "default")
+    payload: dict[str, Any] = {
+        "text": text,
+        "provider": provider_label,
+        "streaming": True,
+        "mode": stream_mode,
+        "audio_duration_sec": duration_sec,
+    }
+    headers: dict[str, str] = {
+        "X-Audio-Duration-Sec": str(duration_sec),
+        "X-STT-Streaming": stream_mode,
+    }
+    if canonical_id:
+        headers["X-Provider-ID"] = canonical_id
+    return JSONResponse(payload, headers=headers)
+
+
+async def _execute_ws_stt(
+    *,
+    websocket: WebSocket,
+    plugin: str | None,
+    model: str | None,
+) -> None:
+    started_at = time.perf_counter()
+    request_id = uuid4().hex
+
+    # Reject unauthenticated or rate-limited WebSocket connections before upgrading.
+    try:
+        verify_websocket_request(websocket)
+    except HTTPException as exc:
+        log(
+            "info",
+            "event=ws_stt_rejected",
+            f"request_id={request_id}",
+            f"path={websocket.url.path}",
+            f"status={exc.status_code}",
+        )
+        await websocket.close(code=1008)
+        return
+
+    async def _fail_after_accept(status_code: int, detail: str, close_code: int | None = None) -> None:
+        code = close_code if close_code is not None else min(4999, 4000 + status_code)
+        await websocket.accept()
+        with contextlib.suppress(Exception):
+            await websocket.send_json({"type": "error", "status_code": status_code, "detail": detail})
+        with contextlib.suppress(Exception):
+            await websocket.close(code=code)
+
+    qp = websocket.query_params
+    try:
+        sample_rate = int(qp.get("sample_rate", str(STT_STREAM_SAMPLE_RATE)))
+        channels = int(qp.get("channels", str(STT_STREAM_CHANNELS)))
+        sample_width = int(qp.get("sample_width", str(STT_STREAM_SAMPLE_WIDTH)))
+    except ValueError:
+        await _fail_after_accept(422, "sample_rate, channels, and sample_width must be integers")
+        return
+
+    language = qp.get("language")
+    prompt = qp.get("prompt")
+    stt_settings = qp.get("settings")
+    if plugin is None and model is None:
+        model = qp.get("model")
+
+    try:
+        current = _host()
+        provider, pool, fallback_model, canonical_id = _resolve_target(
+            current, "stt", plugin_ref=plugin, model_ref=model
+        )
+        extra_options = _parse_stt_settings_json(stt_settings)
+        normalizer = PCMStreamNormalizer(
+            sample_rate=sample_rate,
+            channels=channels,
+            sample_width=sample_width,
+        )
+        preview_model = provider.primary_model if provider is not None else fallback_model
+        _prevalidate_stt_stream_options(
+            preview_model,
+            language=language,
+            prompt=prompt,
+            extra_options=extra_options,
+        )
+        priority, fail_fast = parse_priority_headers(websocket.headers)
+        stt_model, release_slot = await _acquire_slot_direct_async(
+            current,
+            "stt",
+            priority,
+            fail_fast,
+            pool=pool,
+            fallback_model=fallback_model,
+        )
+    except HTTPException as exc:
+        await _fail_after_accept(exc.status_code, str(exc.detail))
+        return
+
+    provider_label = canonical_id or (f"{plugin}/{model}" if plugin and model else plugin or model or "default")
+    outcome = "completed"
+    try:
+        await websocket.accept()
+        loop = asyncio.get_running_loop()
+        stream: Any = None
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt-ws-stream") as executor:
+            try:
+                stream, stream_mode = await loop.run_in_executor(
+                    executor,
+                    lambda: open_stt_stream(
+                        stt_model,
+                        language=language,
+                        prompt=prompt,
+                        extra_options=extra_options,
+                    ),
+                )
+                log(
+                    "info",
+                    "event=ws_stt_started",
+                    f"request_id={request_id}",
+                    f"path={websocket.url.path}",
+                    f"provider={provider_label}",
+                    f"mode={stream_mode}",
+                )
+                await websocket.send_json(
+                    {
+                        "type": "ready",
+                        "provider": provider_label,
+                        "streaming": True,
+                        "mode": stream_mode,
+                        "audio": {
+                            "sample_rate": STT_STREAM_SAMPLE_RATE,
+                            "channels": STT_STREAM_CHANNELS,
+                            "sample_width": STT_STREAM_SAMPLE_WIDTH,
+                            "encoding": "pcm_s16le",
+                        },
+                    }
+                )
+
+                while True:
+                    message = await websocket.receive()
+                    msg_type = message.get("type")
+                    if msg_type == "websocket.disconnect":
+                        outcome = "disconnected"
+                        break
+
+                    chunk = message.get("bytes")
+                    if chunk is not None:
+                        if not chunk:
+                            continue
+                        aligned = normalizer.push(chunk)
+                        try:
+                            _enforce_max_stt_audio_duration(normalizer.duration_sec)
+                        except HTTPException as exc:
+                            outcome = "rejected_413"
+                            await websocket.send_json(
+                                {"type": "error", "status_code": exc.status_code, "detail": str(exc.detail)}
+                            )
+                            await websocket.close(code=1009)
+                            break
+                        if aligned:
+                            await loop.run_in_executor(executor, stream.accept_audio, aligned)
+                        continue
+
+                    text_frame = message.get("text")
+                    if text_frame is not None:
+                        try:
+                            control = json.loads(text_frame)
+                        except ValueError:
+                            outcome = "invalid_control"
+                            await websocket.send_json(
+                                {"type": "error", "status_code": 422, "detail": "Control frame must be valid JSON"}
+                            )
+                            await websocket.close(code=4422)
+                            break
+                        ctrl_type = control.get("type") if isinstance(control, dict) else None
+                        if ctrl_type in {"finish", "end", "eof"}:
+                            text = await loop.run_in_executor(executor, stream.finish)
+                            await websocket.send_json(
+                                {
+                                    "type": "result",
+                                    "text": text,
+                                    "provider": provider_label,
+                                    "streaming": True,
+                                    "mode": stream_mode,
+                                    "audio_duration_sec": normalizer.duration_sec,
+                                }
+                            )
+                            await websocket.close(code=1000)
+                            break
+                        if ctrl_type == "cancel":
+                            outcome = "cancelled"
+                            await websocket.close(code=1000)
+                            break
+                        outcome = "invalid_control"
+                        await websocket.send_json(
+                            {
+                                "type": "error",
+                                "status_code": 422,
+                                "detail": f"Unsupported control message type: {ctrl_type!r}",
+                            }
+                        )
+                        await websocket.close(code=4422)
+                        break
+            except Exception as exc:
+                outcome = f"error:{type(exc).__name__}"
+                with contextlib.suppress(Exception):
+                    await websocket.send_json({"type": "error", "status_code": 500, "detail": str(exc)})
+                with contextlib.suppress(Exception):
+                    await websocket.close(code=1011)
+            finally:
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(loop.run_in_executor(executor, close_stt_stream, stream))
+                    stream = None
+    finally:
+        release_slot()
+        log(
+            "info",
+            "event=ws_stt_completed",
+            f"request_id={request_id}",
+            f"path={websocket.url.path}",
+            f"provider={provider_label}",
+            f"duration_ms={_elapsed_ms(started_at):.1f}",
+            f"audio_duration_sec={normalizer.duration_sec}",
+            f"outcome={outcome}",
+        )
+
+
 async def _execute_custom_stt(
     *,
     plugin: str,
@@ -952,15 +1421,7 @@ async def _execute_custom_stt(
         current, "stt", plugin_ref=plugin, model_ref=model
     )
 
-    extra_options: dict[str, Any] | None = None
-    if stt_settings is not None and stt_settings.strip():
-        try:
-            parsed = json.loads(stt_settings)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail="STT 'settings' form field must be valid JSON") from exc
-        if not isinstance(parsed, dict):
-            raise HTTPException(status_code=422, detail="STT 'settings' form field must be a JSON object")
-        extra_options = parsed
+    extra_options = _parse_stt_settings_json(stt_settings)
 
     priority, fail_fast = parse_priority_headers(request.headers)
     data = await file.read()
@@ -997,6 +1458,74 @@ async def _execute_custom_stt(
         payload["audio_duration_sec"] = duration_sec
         headers["X-Audio-Duration-Sec"] = str(duration_sec)
     return JSONResponse(payload, headers=headers)
+
+
+@app.post("/api/v1/stt/{plugin}/stream")
+async def custom_stream_transcription_by_plugin(
+    plugin: str,
+    request: Request,
+    sample_rate: int = Query(default=STT_STREAM_SAMPLE_RATE),
+    channels: int = Query(default=STT_STREAM_CHANNELS),
+    sample_width: int = Query(default=STT_STREAM_SAMPLE_WIDTH),
+    language: str | None = Query(default=None),
+    prompt: str | None = Query(default=None),
+    stt_settings: str | None = Query(default=None, alias="settings"),
+    auth: Any = Depends(verify_request),
+) -> Response:
+    return await _execute_http_stream_stt(
+        plugin=plugin,
+        model=None,
+        request=request,
+        sample_rate=sample_rate,
+        channels=channels,
+        sample_width=sample_width,
+        language=language,
+        prompt=prompt,
+        stt_settings=stt_settings,
+    )
+
+
+@app.post("/api/v1/stt/{plugin}/{model}/stream")
+async def custom_stream_transcription(
+    plugin: str,
+    model: str,
+    request: Request,
+    sample_rate: int = Query(default=STT_STREAM_SAMPLE_RATE),
+    channels: int = Query(default=STT_STREAM_CHANNELS),
+    sample_width: int = Query(default=STT_STREAM_SAMPLE_WIDTH),
+    language: str | None = Query(default=None),
+    prompt: str | None = Query(default=None),
+    stt_settings: str | None = Query(default=None, alias="settings"),
+    auth: Any = Depends(verify_request),
+) -> Response:
+    return await _execute_http_stream_stt(
+        plugin=plugin,
+        model=model,
+        request=request,
+        sample_rate=sample_rate,
+        channels=channels,
+        sample_width=sample_width,
+        language=language,
+        prompt=prompt,
+        stt_settings=stt_settings,
+    )
+
+
+@app.websocket("/api/v1/stt/{plugin}/stream")
+async def custom_ws_transcription_by_plugin(
+    websocket: WebSocket,
+    plugin: str,
+) -> None:
+    await _execute_ws_stt(websocket=websocket, plugin=plugin, model=None)
+
+
+@app.websocket("/api/v1/stt/{plugin}/{model}/stream")
+async def custom_ws_transcription(
+    websocket: WebSocket,
+    plugin: str,
+    model: str,
+) -> None:
+    await _execute_ws_stt(websocket=websocket, plugin=plugin, model=model)
 
 
 @app.post("/api/v1/stt/{plugin}")
@@ -1125,6 +1654,36 @@ async def custom_create_embeddings(
 @app.get("/v1/models")
 def list_models(auth: Any = Depends(verify_request)) -> dict[str, Any]:
     return {"object": "list", "data": _host().model_list()}
+
+
+@app.post("/v1/audio/transcriptions/stream")
+async def create_streaming_transcription(
+    request: Request,
+    model: str | None = Query(default=None),
+    sample_rate: int = Query(default=STT_STREAM_SAMPLE_RATE),
+    channels: int = Query(default=STT_STREAM_CHANNELS),
+    sample_width: int = Query(default=STT_STREAM_SAMPLE_WIDTH),
+    language: str | None = Query(default=None),
+    prompt: str | None = Query(default=None),
+    stt_settings: str | None = Query(default=None, alias="settings"),
+    auth: Any = Depends(verify_request),
+) -> Response:
+    return await _execute_http_stream_stt(
+        plugin=None,
+        model=model,
+        request=request,
+        sample_rate=sample_rate,
+        channels=channels,
+        sample_width=sample_width,
+        language=language,
+        prompt=prompt,
+        stt_settings=stt_settings,
+    )
+
+
+@app.websocket("/v1/audio/transcriptions/stream")
+async def create_ws_transcription(websocket: WebSocket) -> None:
+    await _execute_ws_stt(websocket=websocket, plugin=None, model=None)
 
 
 @app.post("/v1/audio/transcriptions")
