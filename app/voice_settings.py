@@ -211,6 +211,17 @@ def _merge_exposed_file_field(field: SettingsField, policy: ExposedFilePolicy) -
     return merged
 
 
+def _has_input_fields(elements: list[SettingsElement]) -> bool:
+    for elem in elements:
+        elem_type = elem.get("type")
+        if elem_type == "condition":
+            if _has_input_fields(list(elem.get("fields") or [])):  # type: ignore[arg-type]
+                return True
+        elif elem_type not in _NON_INPUT_FIELD_TYPES and elem_type not in _REMOTE_STRIPPED_FIELD_TYPES:
+            return True
+    return False
+
+
 def _filter_elements(
     elements: list[SettingsElement],
     *,
@@ -219,6 +230,8 @@ def _filter_elements(
     allowed_keys: frozenset[str] | None,
     exposed_files: dict[str, ExposedFilePolicy],
     option_filters: dict[str, frozenset[Any]] | None = None,
+    pruned_select_values: dict[str, set[Any]] | None = None,
+    kept_select_values: dict[str, set[Any]] | None = None,
 ) -> list[SettingsElement]:
     filtered: list[SettingsElement] = []
     for element in elements:
@@ -227,20 +240,38 @@ def _filter_elements(
         if elem_type == "condition":
             cond = element.get("condition") or {}
             cond_key = str(cond.get("key") or "")
+            cond_op = str(cond.get("operator") or "")
+            cond_val = cond.get("value")
             if cond_key in blocked_keys and cond_key not in exposed_files:
                 continue
+            raw_nested = list(element.get("fields") or [])  # type: ignore[arg-type]
             nested = _filter_elements(
-                list(element.get("fields") or []),  # type: ignore[arg-type]
+                raw_nested,
                 blocked_keys=blocked_keys,
                 explicitly_denied=explicitly_denied,
                 allowed_keys=allowed_keys,
                 exposed_files=exposed_files,
                 option_filters=option_filters,
+                pruned_select_values=pruned_select_values,
+                kept_select_values=kept_select_values,
             )
             if nested:
+                if cond_op == "eq" and cond_key and cond_val is not None and kept_select_values is not None:
+                    kept_select_values.setdefault(cond_key, set()).add(cond_val)
                 copied = deepcopy(element)
                 copied["fields"] = nested  # type: ignore[typeddict-unknown-key]
                 filtered.append(copied)
+            elif (
+                cond_op == "eq"
+                and cond_key
+                and cond_val is not None
+                and pruned_select_values is not None
+                and _has_input_fields(raw_nested)
+            ):
+                # All gated input/file fields under this `key == value` condition were stripped
+                # (e.g. a blocked FileSetting like `voice_file` under `voice == "custom"`), so
+                # remember to prune that now-dead option from the select dropdown.
+                pruned_select_values.setdefault(cond_key, set()).add(cond_val)
             continue
 
         if elem_type in _REMOTE_STRIPPED_FIELD_TYPES:
@@ -272,6 +303,33 @@ def _filter_elements(
     return filtered
 
 
+def _prune_dead_select_options(
+    elements: list[SettingsElement],
+    dead_values_by_key: dict[str, set[Any]],
+) -> None:
+    if not dead_values_by_key:
+        return
+    for element in elements:
+        elem_type = element.get("type")
+        if elem_type == "condition":
+            _prune_dead_select_options(
+                list(element.get("fields") or []),  # type: ignore[arg-type]
+                dead_values_by_key,
+            )
+            continue
+        if elem_type != "select":
+            continue
+        key = str(element.get("key") or "")
+        dead_vals = dead_values_by_key.get(key)
+        if not dead_vals:
+            continue
+        opts = list(element.get("select_options") or [])  # type: ignore[arg-type]
+        remaining = [opt for opt in opts if opt.get("value") not in dead_vals]
+        element["select_options"] = remaining  # type: ignore[typeddict-unknown-key]
+        if remaining and element.get("default_value") in dead_vals:
+            element["default_value"] = remaining[0].get("value")  # type: ignore[typeddict-unknown-key]
+
+
 def filter_voice_settings_config(
     grids: list[SettingsGrid] | None,
     *,
@@ -293,6 +351,8 @@ def filter_voice_settings_config(
         if isinstance(option_filters, dict)
         else None
     )
+    pruned_select_values: dict[str, set[Any]] = {}
+    kept_select_values: dict[str, set[Any]] = {}
     result: list[SettingsGrid] = []
     for grid in grids:
         fields = _filter_elements(
@@ -302,12 +362,25 @@ def filter_voice_settings_config(
             allowed_keys=allowed,
             exposed_files=file_policies,
             option_filters=normalized_opt_filters,
+            pruned_select_values=pruned_select_values,
+            kept_select_values=kept_select_values,
         )
         if not fields:
             continue
         copied = deepcopy(grid)
         copied["fields"] = fields
         result.append(copied)
+
+    dead_values_by_key: dict[str, set[Any]] = {}
+    for key, pruned_vals in pruned_select_values.items():
+        still_used = kept_select_values.get(key, set())
+        dead = pruned_vals - still_used
+        if dead:
+            dead_values_by_key[key] = dead
+    if dead_values_by_key:
+        for grid in result:
+            _prune_dead_select_options(list(grid.get("fields") or []), dead_values_by_key)
+
     return result
 
 

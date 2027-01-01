@@ -536,7 +536,19 @@ class PluginHost:
             merged_files_cfg.update(provider_files_cfg)
         exposed_files = parse_exposed_file_policies(merged_files_cfg)
 
-        raw_grids = list(provider_def.get("voice_settings_config") or [])
+        raw_grids_override = None
+        get_voice_cfg = getattr(loaded.plugin, "get_voice_settings_config", None)
+        if callable(get_voice_cfg):
+            raw_grids_override = get_voice_cfg(actual_provider_id, plugin_settings)
+        if raw_grids_override is None and models:
+            model_voice_cfg = getattr(models[0], "voice_settings_config", None)
+            if model_voice_cfg is not None:
+                raw_grids_override = model_voice_cfg
+        raw_grids = list(
+            raw_grids_override
+            if raw_grids_override is not None
+            else (provider_def.get("voice_settings_config") or [])
+        )
         filtered_grids = filter_voice_settings_config(
             raw_grids,
             blocked_keys=blocked,
